@@ -44,6 +44,12 @@ REPORT_CONTENT = {
 }
 
 
+def hwpx_preview_text(path):
+    import hwpx_preview
+    html_text, _ = hwpx_preview.render(path)
+    return html_text
+
+
 def run_new(*argv):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -126,6 +132,49 @@ class BuiltinReport(unittest.TestCase):
         widths = [int(w) for w in re.findall(r'<hp:tbl [^>]*>.*?<hp:sz width="(\d+)"', xml, re.S)]
         self.assertGreater(widths[1], 14230)
         hwpx_core.load(self.out)
+
+    def test_merged_cells(self):
+        block = {"style": "표", "widths": [1, 2, 1, 1],
+                 "header": [["구분", "내용", "일정", "<"],
+                            ["^", "^", "상반기", "하반기"]],
+                 "rows": [["교육", "기초 과정", "○", ""],
+                          ["^", "심화 과정", "", "○"],
+                          ["합계", "<", "2회", "<"]]}
+        report = hwpx_new.make("보고서", {"blocks": [block]}, self.out)
+        self.assertTrue(report["ok"], report)
+        t = hwpx_core.load(self.out).tables[-1]
+        self.assertEqual((t.rows, t.cols), (5, 4))
+        spans = {(c["row"], c["col"]): (c["rowspan"], c["colspan"]) for c in t.cells}
+        self.assertEqual(len(spans), 14)      # 3+2+4+3+2칸
+        self.assertEqual(spans[(0, 0)], (2, 1))      # 구분: 머리행 두 줄
+        self.assertEqual(spans[(0, 2)], (1, 2))      # 일정: 두 열
+        self.assertEqual(spans[(2, 0)], (2, 1))      # 교육: 두 행
+        self.assertEqual(spans[(4, 0)], (1, 2))      # 합계
+        self.assertEqual(spans[(4, 2)], (1, 2))
+        self.assertEqual(t.grid(fill_merged=True)[3][:2], ["교육", "심화 과정"])
+        with zipfile.ZipFile(self.out) as z:
+            xml = z.read("Contents/section0.xml").decode()
+        tbl = xml[xml.rindex("<hp:tbl "):]
+        sizes = re.findall(r'<hp:cellSpan colSpan="(\d+)" rowSpan="(\d+)"\s*/><hp:cellSz width="(\d+)" height="(\d+)"', tbl)
+        total = int(re.search(r'<hp:sz width="(\d+)"', tbl).group(1))
+        first_row = [int(w) for cs, rs, w, h in sizes[:3]]
+        self.assertEqual(sum(first_row), total, "첫 행 칸 너비 합이 표 너비와 같아야 한다")
+        self.assertIn("구분", hwpx_preview_text(self.out))
+
+    def test_bad_merges(self):
+        cases = [
+            {"header": ["<", "a"]},                                   # 첫 칸에 '<'
+            {"rows": [["^", "a"]]},                                   # 첫 행에 '^'
+            {"rows": [["a", "b"], ["^", "<"]]},                       # 직사각형 아님
+            {"rows": [["a", "b"], ["^", "^"]]},                       # 행 전체가 합쳐짐
+            {"header": [["a", "b"], "c"]},                            # 목록과 값 섞임
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                report = hwpx_new.make("보고서", {"blocks": [{"style": "표", **case}]}, self.out)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["errors"][0]["error"], "bad_value")
+        self.assertFalse(os.path.exists(self.out))
 
     def test_cli(self):
         content = os.path.join(self.tmp.name, "c.json")

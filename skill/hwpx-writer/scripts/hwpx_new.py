@@ -26,6 +26,8 @@
         {"style": "절", "번호": "1", "text": "기본 방향"},
         {"style": "□", "text": "…"},
         {"style": "표", "header": ["구분", "내용"], "rows": [["가", "나"]], "widths": [1, 3]},
+        {"style": "표", "header": [["구분", "일정", "<"], ["^", "상반기", "하반기"]],   # 병합: '<' 왼쪽, '^' 위
+         "rows": [["교육", "○", ""], ["합계", "1회", "<"]]},
         {"style": "쪽나눔"}
      ]}
 
@@ -373,14 +375,21 @@ class Builder:
             raise FillError("bad_template", "표 견본은 2행(머리행·본문행) 이상이어야 합니다.")
         header = b.get("header") or []
         rows = b.get("rows") or []
-        if not isinstance(rows, list) or not all(isinstance(r, list) for r in rows):
-            raise FillError("bad_value", "표 rows는 행 목록(각 행은 칸 값 목록)이어야 합니다.")
-        ncols = max([len(header)] + [len(r) for r in rows])
+        if not isinstance(header, list) or not isinstance(rows, list) or not all(isinstance(r, list) for r in rows):
+            raise FillError("bad_value", "표 header는 목록(여러 줄 머리행이면 행 목록), rows는 행 목록이어야 합니다.")
+        head_rows = header if header and all(isinstance(h, list) for h in header) else ([header] if header else [])
+        if any(isinstance(v, list) for h in head_rows for v in h):
+            raise FillError("bad_value", "header 안에 목록과 값을 섞어 쓸 수 없습니다.")
+        data = [list(r) for r in head_rows + rows]
+        ncols = max([len(r) for r in data] + [0])
         if ncols == 0:
             raise FillError("bad_value", "표에 header나 rows가 있어야 합니다.")
+        for r in data:
+            r.extend([""] * (ncols - len(r)))
         widths = b.get("widths") or [1] * ncols
         if len(widths) != ncols or not all(isinstance(w, (int, float)) and w > 0 for w in widths):
             raise FillError("bad_value", f"widths는 양수 {ncols}개여야 합니다.")
+        spans = merge_spans(data)
         sz = first_child(tbl, "sz")
         hdr_cells, body_cells = children(trs[0], "tc"), children(trs[1], "tc")
         total = to_int(sz.get("width")) if sz is not None else 0
@@ -390,10 +399,11 @@ class Builder:
         col_w = [int(total * w / sum(widths)) for w in widths]
         col_w[-1] += total - sum(col_w)
 
-        def proto(cells: List[ET.Element], j: int) -> ET.Element:
+        def proto(cells: List[ET.Element], j: int, span: int) -> ET.Element:
+            """칸 견본: 첫 열·가운데 열·끝 열의 테두리가 다를 수 있어 위치에 맞는 것을 쓴다."""
             if ncols == 1 or len(cells) == 1 or j == 0:
                 return cells[0]
-            if j == ncols - 1:
+            if j + span - 1 == ncols - 1:
                 return cells[-1]
             return cells[1] if len(cells) > 2 else cells[0]
 
@@ -406,39 +416,83 @@ class Builder:
             return min(hs) if hs else 0
 
         tr_templates = (trs[0], trs[1])
-        row_h = (row_height(hdr_cells), row_height(body_cells))
+        # 병합 칸을 견본으로 쓰면 높이가 크게 남으므로 행 높이로 맞춘다(한글이 글자에 맞춰 늘림)
+        row_h = [row_height(hdr_cells) if r < len(head_rows) else row_height(body_cells) for r in range(len(data))]
         for tr in trs:
             tbl.remove(tr)
-        data = ([header] if header else []) + rows
-        total_h = 0
         for r, values in enumerate(data):
-            is_head = bool(header) and r == 0
+            is_head = r < len(head_rows)
             tr = copy.deepcopy(tr_templates[0 if is_head else 1])
             for tc in children(tr, "tc"):
                 tr.remove(tc)
             cells = hdr_cells if is_head else body_cells
             for j in range(ncols):
-                tc = copy.deepcopy(proto(cells, j))
+                if (r, j) not in spans:
+                    continue  # 다른 칸에 합쳐진 자리는 쓰지 않는다(한글 저장 방식)
+                rs, cs = spans[(r, j)]
+                tc = copy.deepcopy(proto(cells, j, cs))
                 addr, span, csz = first_child(tc, "cellAddr"), first_child(tc, "cellSpan"), first_child(tc, "cellSz")
                 if addr is not None:
                     addr.set("colAddr", str(j))
                     addr.set("rowAddr", str(r))
                 if span is not None:
-                    span.set("colSpan", "1")
-                    span.set("rowSpan", "1")
+                    span.set("colSpan", str(cs))
+                    span.set("rowSpan", str(rs))
                 if csz is not None:
-                    csz.set("width", str(col_w[j]))
-                    # 병합 칸을 견본으로 쓰면 높이가 크게 남으므로 행 높이로 맞춘다(한글이 글자에 맞춰 늘림)
-                    csz.set("height", str(row_h[0 if is_head else 1]))
-                value = values[j] if j < len(values) else ""
+                    csz.set("width", str(sum(col_w[j:j + cs])))
+                    csz.set("height", str(sum(row_h[r:r + rs])))
+                value = values[j]
                 set_cell_text(tc, "" if value is None else str(value))
                 tr.append(tc)
-            total_h += max(height(tc) for tc in children(tr, "tc"))
             tbl.append(tr)
         tbl.set("rowCnt", str(len(data)))
         tbl.set("colCnt", str(ncols))
-        if sz is not None and total_h:
-            sz.set("height", str(total_h))
+        if sz is not None and sum(row_h):
+            sz.set("height", str(sum(row_h)))
+
+
+MERGE_LEFT, MERGE_UP = "<", "^"
+
+
+def merge_spans(data: List[List]) -> Dict[Tuple[int, int], Tuple[int, int]]:
+    """표 값 격자에서 병합 칸을 찾는다. '<'는 왼쪽 칸과, '^'는 위 칸과 합친다.
+
+    돌려주는 값: 실제로 쓰는 칸 (행, 열) → (행 수, 열 수). 합쳐진 자리는 들어 있지 않다.
+    합친 모양은 직사각형이어야 한다(오른쪽으로 '<', 아래로 '^', 그 안쪽은 '<'나 '^').
+    """
+    def mark(v):
+        return v.strip() if isinstance(v, str) and v.strip() in (MERGE_LEFT, MERGE_UP) else None
+
+    nrows, ncols = len(data), len(data[0])
+    covered = set()
+    spans = {}
+    for r in range(nrows):
+        for c in range(ncols):
+            if (r, c) in covered:
+                continue
+            m = mark(data[r][c])
+            if m is not None:
+                where = "왼쪽" if m == MERGE_LEFT else "위"
+                raise FillError("bad_value", f"표 {r + 1}행 {c + 1}열의 '{m}'은 합칠 {where} 칸이 없거나, 합친 모양이 직사각형이 아닙니다.")
+            cs = 1
+            while c + cs < ncols and mark(data[r][c + cs]) == MERGE_LEFT:
+                cs += 1
+            rs = 1
+            while r + rs < nrows and mark(data[r + rs][c]) == MERGE_UP:
+                rs += 1
+            for rr in range(r, r + rs):
+                for cc in range(c, c + cs):
+                    if (rr, cc) == (r, c):
+                        continue
+                    if mark(data[rr][cc]) is None or (rr, cc) in covered:
+                        raise FillError("bad_value", f"표 {rr + 1}행 {cc + 1}열: 합친 모양이 직사각형이 아닙니다. "
+                                        f"{r + 1}행 {c + 1}열부터 {rs}행×{cs}열 안은 모두 '<'나 '^'여야 합니다.")
+                    covered.add((rr, cc))
+            spans[(r, c)] = (rs, cs)
+    for r in range(nrows):
+        if not any((r, c) in spans for c in range(ncols)):
+            raise FillError("bad_value", f"표 {r + 1}행이 모두 위 칸과 합쳐져 있습니다. 행을 지우거나 값을 넣어 주세요.")
+    return spans
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +525,10 @@ def make(template: str, content: dict, out: str, preview: Optional[str] = None) 
             el.set("pageBreak", "1")
             pending_break = False
         made.append(el)
-        plain.append(b.get("text") or " | ".join(str(x) for x in (b.get("header") or [])))
+        head = b.get("header") or []
+        if head and isinstance(head[0], list):
+            head = head[0]
+        plain.append(b.get("text") or " | ".join(str(x) for x in head))
     if errors:
         return {"ok": False, "saved": None, "errors": errors}
 
