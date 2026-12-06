@@ -206,6 +206,21 @@ class Synthetic(unittest.TestCase):
         doc = hwpx_core.load(path)
         self.assertEqual([s["body"][0].text for s in doc.sections], ["셋째", "첫째", "둘째"])
 
+    def test_section_missing_from_spine_is_kept(self):
+        path = os.path.join(self.tmp.name, "spine.hwpx")
+        make_hwpx(path, [p("첫째"), p("둘째")], spine_order=[0, 0])
+        doc = hwpx_core.load(path)
+        self.assertEqual([s["body"][0].text for s in doc.sections], ["첫째", "둘째"])
+        self.assertTrue(any("section1" in w for w in doc.warnings))
+
+    def test_check_ignores_ratios(self):
+        def rules(text):
+            path = os.path.join(self.tmp.name, "ratio.hwpx")
+            make_hwpx(path, [p(text)])
+            return set(hwpx_analyze.check(hwpx_core.load(path), strict=True)["summary"]["by_rule"])
+        self.assertNotIn("TIME_NO_ZERO", rules("축척 1:25,000 지도, 교사 비율 1:15"))
+        self.assertIn("TIME_NO_ZERO", rules("회의는 9:30에 시작"))
+
     def test_section_numeric_fallback(self):
         path = os.path.join(self.tmp.name, "nospine.hwpx")
         bodies = [p(f"S{i}") for i in range(12)]
@@ -262,6 +277,26 @@ class Errors(unittest.TestCase):
                 f'<hs:sec {NS}>{p("&a;")}</hs:sec>')
         make_hwpx(path, [p("x")], raw_sections={0: evil})
         self.assertCode(path, "unsafe_xml")
+
+    def test_hostile_files_are_contained(self):
+        # 터무니없는 병합 값·음수 주소: 격자가 폭증하거나 오류 없이 표 범위 안으로 제한
+        path = self.path("span.hwpx")
+        make_hwpx(path, [p("", table(1, 2, "<hp:tr>" + cell(0, -5, "a", rowspan=20000, colspan=20000)
+                                     + cell(0, 1, "b") + "</hp:tr>"))])
+        t = hwpx_core.load(path).tables[0]
+        self.assertEqual(len(t.grid()), 1)
+        self.assertEqual(len(t.grid()[0]), 2)
+        # UTF-16으로 감싼 엔티티 선언
+        path = self.path("u16.hwpx")
+        evil = ('<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE sec [<!ENTITY a "aaaa">]>'
+                f'<hs:sec {NS}>{p("&a;")}</hs:sec>').encode("utf-16")
+        make_hwpx(path, [p("x")], raw_sections={0: evil})
+        self.assertCode(path, "unsafe_xml")
+        # 깊게 중첩된 XML
+        path = self.path("deep.hwpx")
+        deep = f'<hs:sec {NS}>' + "<hp:x>" * 5000 + "</hp:x>" * 5000 + "</hs:sec>"
+        make_hwpx(path, [p("x")], raw_sections={0: deep})
+        self.assertCode(path, "too_deep")
 
     def test_encrypted(self):
         path = self.path("enc.hwpx")
@@ -369,6 +404,30 @@ class Cli(unittest.TestCase):
                 rows = list(csv.reader(fh))
             self.assertEqual(rows[2][0], "")  # 병합 원본 칸이 비어 있으므로 채워도 빈 값
             self.assertEqual(rows[2][1], "철도정책과")
+
+    def test_csv_formula_cells_are_neutralised(self):
+        self.assertEqual(hwpx_read.csv_safe("=HYPERLINK(1)"), "'=HYPERLINK(1)")
+        self.assertEqual(hwpx_read.csv_safe("+1+1"), "'+1+1")
+        self.assertEqual(hwpx_read.csv_safe("- 하위 항목"), "'- 하위 항목")
+        self.assertEqual(hwpx_read.csv_safe("-1,200"), "-1,200")
+        self.assertEqual(hwpx_read.csv_safe("홍길동"), "홍길동")
+
+    def test_bad_sections_is_usage_error(self):
+        code, out = run_cli("text", fixture("gyehoek-reference.hwpx"), "--sections", "abc")
+        self.assertEqual(code, 1)
+        self.assertIn("bad_sections", out)
+
+    def test_tables_in_notes_and_textboxes_are_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "notes.hwpx")
+            foot_table = table(1, 1, "<hp:tr>" + cell(0, 0, "각주표") + "</hp:tr>")
+            note = ('<hp:ctrl><hp:footNote number="1"><hp:subList>' + p("", foot_table)
+                    + "</hp:subList></hp:footNote></hp:ctrl>")
+            make_hwpx(path, [p("본문", note)])
+            code, out = run_cli("text", path)
+            self.assertIn("각주표", out)
+            code, out = run_cli("text", path, "--format", "json")
+            self.assertEqual(len(json.loads(out)["other_tables"]), 1)
 
     def test_tables_bad_number(self):
         code, out = run_cli("tables", fixture("bodojaryo-reference.hwpx"), "--table", "99")

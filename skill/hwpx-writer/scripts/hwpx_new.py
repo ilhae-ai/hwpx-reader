@@ -51,7 +51,7 @@ sys.path.insert(0, _HERE)
 if not os.path.exists(os.path.join(_HERE, "hwpx_core.py")):  # 저장소에서 바로 실행할 때
     sys.path.insert(0, os.path.join(_HERE, "..", "..", "hwpx-reader", "scripts"))
 
-from hwpx_core import HwpxError, children, first_child, load, local, to_int  # noqa: E402
+from hwpx_core import HwpxError, children, first_child, load, local, to_int, use_utf8_output  # noqa: E402
 from hwpx_fill import (  # noqa: E402
     Editor, FillError, _line_breaks, _pieces, drop_linesegs, emit, emit_json, replace_in, replace_in_paragraph,
     same_file,
@@ -138,17 +138,25 @@ class Template:
         self.samples: Dict[str, ET.Element] = {}
         self.markers: Dict[str, str] = {}        # 역할 → 문서에 적힌 표시 그대로(공백 포함)
         self.anchor: Optional[Tuple[str, int]] = None
+        self.warnings: List[str] = []
         for sec in self.ed.names:
             root = self.ed.roots[sec]
             for p in list(children(root, "p")):
                 roles = _ROLE.findall(subtree_text(p))
                 if not roles:
                     continue
+                distinct = sorted(set(r.strip() for r in roles))
+                if len(distinct) > 1:
+                    raise HwpxError("bad_template", "한 견본 안에 표시가 여러 개 있습니다("
+                                    + ", ".join("{{@" + r + "}}" for r in distinct)
+                                    + "). 표 하나에 견본을 모아 두지 말고, 견본마다 본문의 문단 하나에 따로 두세요.")
                 if self.anchor is None:
                     self.anchor = (sec, list(root).index(p))
                 if roles[0].strip() not in self.samples:
                     self.samples[roles[0].strip()] = p
                     self.markers[roles[0].strip()] = "{{@" + roles[0] + "}}"
+                else:
+                    self.warnings.append(f"'{roles[0].strip()}' 견본이 여러 개라 첫 번째만 씁니다.")
                 root.remove(p)
                 self.ed.dirty.add(sec)
         if self.anchor is None:
@@ -173,7 +181,7 @@ class Template:
         for role, p in self.samples.items():
             keys = sorted(set(k.strip() for k in _KEY.findall(subtree_text(p))))
             roles.append({"style": role, "kind": "표" if self.is_table(role) else "문단", "keys": keys})
-        return {"roles": roles, "fields": self.fields}
+        return {"roles": roles, "fields": self.fields, "warnings": self.warnings}
 
 
 def resolve_template(name: str) -> str:
@@ -588,7 +596,10 @@ def make(template: str, content: dict, out: str, preview: Optional[str] = None) 
         os.remove(out)
         raise HwpxError("save_failed", f"만든 파일을 다시 읽지 못해 지웠습니다: {exc.message}")
     leftover = sorted(set(re.findall(r"\{\{[^{}]+\}\}", "\n".join(p.text for p in new_doc.paragraphs))))
+    if pending_break:
+        tpl.warnings.append("마지막 '쪽나눔' 뒤에 내용이 없어 쪽나눔을 넣지 않았습니다.")
     report = {"ok": True, "saved": os.path.abspath(out), "blocks": len(made), "tables": len(new_doc.tables),
+              "warnings": tpl.warnings,
               "missing_fields": missing_fields, "leftover_markers": leftover}
     if preview:
         import hwpx_preview
@@ -631,6 +642,7 @@ def cmd_roles(args) -> int:
     out.extend(f"- `{r['style']}` — {r['kind']}" + (f" (추가 키: {', '.join(r['keys'])})" if r["keys"] else "")
                for r in info["roles"])
     out.append(f"- 고정 자리(fields): {', '.join(info['fields']) or '없음'}")
+    out.extend(f"- 주의: {w}" for w in info["warnings"])
     emit("\n".join(out))
     return 0
 
@@ -669,6 +681,7 @@ def cmd_new(args) -> int:
                 out.append(f"- 값을 주지 않아 비운 고정 자리: {', '.join(report['missing_fields'])}")
             if report["leftover_markers"]:
                 out.append(f"- 남은 표시(확인 필요): {', '.join(report['leftover_markers'])}")
+            out.extend(f"- 주의: {w}" for w in report["warnings"])
             if report.get("preview"):
                 out.append(f"- 미리보기: {report['preview']}")
             out += ["", "한컴오피스에서 열어 글꼴·줄바꿈·쪽 배치를 확인해 주세요."]
@@ -694,6 +707,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    use_utf8_output()
     args = build_parser().parse_args(argv)
     try:
         return {"templates": cmd_templates, "roles": cmd_roles, "new": cmd_new}[args.command](args)

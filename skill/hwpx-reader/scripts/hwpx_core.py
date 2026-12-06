@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
@@ -77,19 +78,50 @@ def to_int(value, default: int = 0) -> int:
         return default
 
 
+def use_utf8_output():
+    """한국어 Windows에서 출력을 파이프로 받으면 cp949라 —, ✕ 같은 글자에서 멈춘다. UTF-8로 맞춘다."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and (stream.encoding or "").lower().replace("-", "") != "utf8":
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def hwpunit_to_mm(value) -> float:
     return round(to_int(value) / HWPUNIT_PER_MM, 1)
 
 
+MAX_TABLE_ROWS = 10000   # 표 한 개의 행·열 상한(손상 파일 방어). 실제 문서 표는 이보다 훨씬 작다.
+MAX_TABLE_COLS = 256
+MAX_XML_DEPTH = 300      # 정상 문서의 XML 깊이는 수십 단계다
+
+
+def _depth_ok(root) -> bool:
+    stack = [(root, 1)]
+    while stack:
+        el, d = stack.pop()
+        if d > MAX_XML_DEPTH:
+            return False
+        stack.extend((c, d + 1) for c in el)
+    return True
+
+
 def _parse_xml(data: bytes, name: str):
     # DTD·엔티티 선언은 정상 HWPX에 쓰이지 않는다. 엔티티 확장 공격을 원천 차단.
+    # HWPX의 XML은 UTF-8이다. UTF-16·32처럼 0 바이트가 섞인 인코딩은 아래 글자 검사를 피해 갈 수 있어 받지 않는다.
+    if b"\x00" in data[:64] or data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        raise HwpxError("unsafe_xml", f"{name}이(가) UTF-8이 아닌 인코딩이라 읽지 않습니다.")
     head = data[:4096].upper()
     if b"<!DOCTYPE" in head or b"<!ENTITY" in data.upper():
         raise HwpxError("unsafe_xml", f"{name}에 허용되지 않는 DTD/엔티티 선언이 있어 읽기를 중단했습니다.")
     try:
-        return ET.fromstring(data)
+        root = ET.fromstring(data)
     except ET.ParseError as exc:
         raise HwpxError("broken_xml", f"{name}의 XML이 손상되어 읽을 수 없습니다 ({exc}).")
+    if not _depth_ok(root):
+        raise HwpxError("too_deep", f"{name}의 XML이 비정상적으로 깊게 중첩되어 있어 읽기를 중단했습니다.")
+    return root
 
 
 # ---------------------------------------------------------------------------
@@ -200,14 +232,15 @@ class Package:
                     if local(ref.tag) == "itemref":
                         href = hrefs.get(ref.get("idref"), "")
                         href = posixpath.normpath(href) if href else ""
-                        if re.match(r"Contents/section\d+\.xml$", href) and self.has(href):
+                        if re.match(r"Contents/section\d+\.xml$", href) and self.has(href) and href not in ordered:
                             ordered.append(href)
             except HwpxError:
                 ordered = []
-        if not ordered:
-            found = [n for n in self.infos if re.match(r"Contents/section\d+\.xml$", n)]
-            ordered = sorted(found, key=lambda n: int(re.findall(r"\d+", n)[-1]))
-        return ordered
+        found = sorted((n for n in self.infos if re.match(r"Contents/section\d+\.xml$", n)),
+                       key=lambda n: int(re.findall(r"\d+", n)[-1]))
+        # 목록(spine)에 빠진 섹션 파일도 버리지 않고 뒤에 붙인다
+        self.unlisted_sections = [n for n in found if n not in ordered] if ordered else []
+        return ordered + self.unlisted_sections if ordered else found
 
 
 # ---------------------------------------------------------------------------
@@ -471,8 +504,8 @@ class _Parser:
         if m:
             t.parent = int(m.group(1))
         self.doc.tables.append(t)  # 중첩 표보다 먼저 번호를 받도록 바로 등록
-        t.rows = to_int(tbl.get("rowCnt"))
-        t.cols = to_int(tbl.get("colCnt"))
+        t.rows = min(max(0, to_int(tbl.get("rowCnt"))), MAX_TABLE_ROWS)
+        t.cols = min(max(0, to_int(tbl.get("colCnt"))), MAX_TABLE_COLS)
 
         cap = first_child(tbl, "caption")
         if cap is not None:
@@ -491,6 +524,11 @@ class _Parser:
                 col = to_int(addr.get("colAddr"), col_guess) if addr is not None else col_guess
                 rowspan = max(1, to_int(span.get("rowSpan"), 1)) if span is not None else 1
                 colspan = max(1, to_int(span.get("colSpan"), 1)) if span is not None else 1
+                # 손상·악성 파일의 터무니없는 주소·병합 값으로 격자가 폭증하지 않게 범위를 제한한다
+                row = min(max(0, row), MAX_TABLE_ROWS - 1)
+                col = min(max(0, col), MAX_TABLE_COLS - 1)
+                rowspan = min(rowspan, max(t.rows - row, 1) if t.rows else 1, MAX_TABLE_ROWS - row)
+                colspan = min(colspan, max(t.cols - col, 1) if t.cols else 1, MAX_TABLE_COLS - col)
                 col_guess = col + colspan
                 sub = first_child(tc, "subList")
                 cell_where = f"표 {number} ({row + 1},{col + 1})"
@@ -624,6 +662,8 @@ def load(path: str) -> Document:
     names = pkg.section_names()
     if not names:
         raise HwpxError("no_sections", "문서 본문(Contents/section*.xml)을 찾을 수 없습니다.")
+    for name in getattr(pkg, "unlisted_sections", []):
+        doc.warnings.append(f"{name}이(가) 문서 목록(content.hpf)에 없어 맨 뒤에 붙여 읽었습니다.")
     for index, name in enumerate(names):
         root = pkg.read_xml(name)
         doc.sections.append(parser.section_root(root, index, name))

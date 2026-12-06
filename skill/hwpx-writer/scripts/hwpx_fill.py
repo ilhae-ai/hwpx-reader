@@ -39,6 +39,7 @@ if not os.path.exists(os.path.join(_HERE, "hwpx_core.py")):  # 저장소에서 �
 
 from hwpx_core import (  # noqa: E402
     MAX_FILE_BYTES, Document, HwpxError, Package, _parse_xml, children, first_child, load, local, to_int,
+    use_utf8_output,
 )
 import hwpx_analyze  # noqa: E402
 
@@ -622,6 +623,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    use_utf8_output()
     args = build_parser().parse_args(argv)
     try:
         return cmd_slots(args) if args.command == "slots" else cmd_fill(args)

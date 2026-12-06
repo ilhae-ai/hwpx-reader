@@ -253,6 +253,21 @@ class CustomTemplate(unittest.TestCase):
             self.assertEqual(texts[-1], "작성: ")
             self.assertEqual(doc.tables[0].grid(), [["날짜", "할 일", "담당"], ["1일", "준비", "김"]])
 
+    def test_template_problems_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            many = os.path.join(tmp, "모음.hwpx")
+            make_hwpx(many, [p("", table(1, 2, "<hp:tr>" + cell(0, 0, "□ {{@□}}") + cell(0, 1, "ㅇ {{@ㅇ}}") + "</hp:tr>"))])
+            code, text = run_new("roles", many)
+            self.assertEqual(code, 2)
+            self.assertIn("{{@ㅇ}}", text)
+            twice = os.path.join(tmp, "두번.hwpx")
+            make_hwpx(twice, [p("□ {{@□}}") + p("□ {{@□}}")])
+            info = hwpx_new.Template(twice).describe()
+            self.assertEqual(len(info["warnings"]), 1)
+            report = hwpx_new.make(twice, {"blocks": [{"style": "□", "text": "x"}, {"style": "쪽나눔"}]},
+                                   os.path.join(tmp, "o.hwpx"))
+            self.assertEqual(len(report["warnings"]), 2)
+
     def test_template_without_samples(self):
         with tempfile.TemporaryDirectory() as tmp:
             tpl = os.path.join(tmp, "t.hwpx")

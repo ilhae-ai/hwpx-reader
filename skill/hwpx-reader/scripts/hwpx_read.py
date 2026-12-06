@@ -19,12 +19,13 @@ import argparse
 import csv
 import json
 import os
+import re
 import sys
 from typing import List, Optional, Set
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from hwpx_core import Document, HwpxError, Table, load, text_char_count  # noqa: E402
+from hwpx_core import Document, HwpxError, Table, load, text_char_count, use_utf8_output  # noqa: E402
 import hwpx_analyze  # noqa: E402
 import hwpx_preview  # noqa: E402
 
@@ -34,6 +35,13 @@ MERGE_LEGEND = "(← 왼쪽 칸과 병합됨, ↑ 위 칸과 병합됨)"
 # ---------------------------------------------------------------------------
 # 출력 도우미
 # ---------------------------------------------------------------------------
+
+def csv_safe(value: str) -> str:
+    """엑셀이 수식으로 실행하지 않게, =·+·@·탭으로 시작하거나 숫자가 아닌 -로 시작하는 칸 앞에 '를 붙인다."""
+    if value and (value[0] in "=+@\t\r" or (value[0] == "-" and not re.fullmatch(r"-\d[\d,]*(\.\d+)?", value))):
+        return "'" + value
+    return value
+
 
 def emit(text: str):
     sys.stdout.write(text if text.endswith("\n") else text + "\n")
@@ -47,6 +55,10 @@ def md_cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\r", "").replace("\n", "<br>").strip()
 
 
+class UsageError(Exception):
+    pass
+
+
 def parse_sections(spec: Optional[str], total: int) -> Optional[Set[int]]:
     """'1-3,5' (1부터) -> {0,1,2,4}."""
     if not spec:
@@ -58,9 +70,13 @@ def parse_sections(spec: Optional[str], total: int) -> Optional[Set[int]]:
             continue
         if "-" in part:
             a, b = part.split("-", 1)
-            lo, hi = int(a), int(b) if b else total
+            if not a.strip().isdigit() or (b.strip() and not b.strip().isdigit()):
+                raise UsageError(part)
+            lo, hi = int(a), int(b) if b.strip() else total
             chosen.update(range(lo - 1, hi))
         else:
+            if not part.isdigit():
+                raise UsageError(part)
             chosen.add(int(part) - 1)
     return {i for i in chosen if 0 <= i < total}
 
@@ -198,6 +214,7 @@ def cmd_text(doc: Document, args) -> int:
 
     if args.format == "json":
         sections = []
+        shown: Set[int] = set()
         for s in doc.sections:
             if chosen is not None and s["index"] not in chosen:
                 continue
@@ -209,6 +226,7 @@ def cmd_text(doc: Document, args) -> int:
                 for kind, num in p.objects:
                     if kind == "table" and not args.no_tables:
                         blocks.append({"type": "table", **doc.tables[num - 1].to_dict()})
+                        shown.add(num)
                     elif kind == "textbox":
                         blocks.append({"type": "textbox", **doc.textboxes[num - 1]})
             sections.append({"index": s["index"] + 1, "blocks": blocks})
@@ -218,6 +236,9 @@ def cmd_text(doc: Document, args) -> int:
             "notes": doc.notes,
             "headers_footers": [h for h in doc.headers if h["text"]],
             "nested_tables": [t.to_dict() for t in doc.tables if t.parent] if not args.no_tables else [],
+            # 각주·머리말·글상자 안의 표처럼 본문 블록에 나오지 않은 표
+            "other_tables": [t.to_dict() for t in doc.tables if not t.parent and t.number not in shown
+                             and (chosen is None or t.section in chosen)] if not args.no_tables else [],
         })
         return 0
 
@@ -255,6 +276,12 @@ def cmd_text(doc: Document, args) -> int:
     heads = [h for h in doc.headers if h["text"] and (chosen is None or h["section"] in chosen)]
     if heads:
         out += ["## 머리말·꼬리말", ""] + [f"- {h['kind']}: {h['text']}" for h in heads] + [""]
+    rest = [t for t in doc.tables if t.number not in done and not t.parent
+            and (chosen is None or t.section in chosen)] if not args.no_tables else []
+    if rest:
+        out += ["## 그 밖의 표 (각주·머리말·글상자 안)", ""]
+        for t in rest:
+            render_table_tree(doc, t, out, done)
 
     text = "\n".join(out)
     if args.max_chars and len(text) > args.max_chars:
@@ -287,7 +314,7 @@ def cmd_tables(doc: Document, args) -> int:
         for t in tables:
             path = os.path.join(args.csv_dir, f"{stem}_표{t.number}.csv")
             with open(path, "w", encoding="utf-8-sig", newline="") as fh:  # BOM: 엑셀 한글 깨짐 방지
-                csv.writer(fh).writerows(t.grid(fill_merged=args.fill_merged))
+                csv.writer(fh).writerows([[csv_safe(v) for v in row] for row in t.grid(fill_merged=args.fill_merged)])
             written.append(path)
 
     if args.format == "json":
@@ -463,16 +490,25 @@ COMMANDS = {"info": cmd_info, "text": cmd_text, "tables": cmd_tables, "structure
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    use_utf8_output()
     args = build_parser().parse_args(argv)
+
+    def fail(code: str, message: str, status: int) -> int:
+        if args.format == "json":
+            emit_json({"ok": False, "error": code, "message": message})
+        else:
+            emit(f"{'읽기 실패' if status == 2 else '사용법 오류'} [{code}]: {message}")
+        return status
+
     try:
         doc = load(args.file)
+        return COMMANDS[args.command](doc, args)
     except HwpxError as exc:
-        if args.format == "json":
-            emit_json({"ok": False, "error": exc.code, "message": exc.message})
-        else:
-            emit(f"읽기 실패 [{exc.code}]: {exc.message}")
-        return 2
-    return COMMANDS[args.command](doc, args)
+        return fail(exc.code, exc.message, 2)
+    except RecursionError:
+        return fail("too_deep", "문서 구조가 비정상적으로 깊어 읽기를 중단했습니다.", 2)
+    except UsageError as exc:
+        return fail("bad_sections", f"--sections 형식이 아닙니다: {exc} (예: 1-3,5)", 1)
 
 
 if __name__ == "__main__":

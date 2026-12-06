@@ -439,7 +439,10 @@ def render(path: str, images: bool = True) -> tuple:
     """(html 문자열, 통계 dict)를 돌려준다. 읽기 실패는 HwpxError."""
     doc = load(path)
     pkg = Package(path)
-    header = pkg.read_xml("Contents/header.xml") if pkg.has("Contents/header.xml") else None
+    try:
+        header = pkg.read_xml("Contents/header.xml") if pkg.has("Contents/header.xml") else None
+    except HwpxError:
+        header = None   # 서식 정보가 깨져도 기본 서식으로 그린다(load()는 경고만 남김)
     renderer = _Renderer(doc, pkg, _Styles(header), images)
     pages: List[str] = []
     for name in pkg.section_names():
