@@ -9,12 +9,25 @@ ChatGPT·ChatGPT Work·Claude에 설치해서 쓰는 **한글(HWPX) 문서 읽�
 
 **내려받기: [hwpx-reader.zip (최신 버전)](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-reader.zip)** · 설치 방법은 [설치 가이드](docs/설치가이드.md), 질문 예시는 [사용 예시](docs/사용예시.md)를 보세요.
 
+## 양식 채우기 스킬 hwpx-writer (시험 단계)
+
+받은 .hwpx 양식의 빈 표 칸·이름 붙은 칸·누름틀·○○ 자리표시·체크박스를 채워 **새 .hwpx로 저장**하고, 결과를 HTML 미리보기로 보여 줍니다. 원본 서식은 그대로 두고 글자만 바꿉니다.
+
+- 한컴오피스에서 결과 파일을 열어 보는 확인을 마친 뒤 릴리스에 올릴 예정입니다. 지금은 `python3 build.py`로 만든 `dist/hwpx-writer.zip`으로 시험합니다.
+- 빈 문서에서 새 서식을 만들지는 않습니다.
+
+```bash
+python3 skill/hwpx-writer/scripts/hwpx_fill.py slots 양식.hwpx               # 채울 자리 목록
+python3 skill/hwpx-writer/scripts/hwpx_fill.py fill  양식.hwpx --values 값.json -o 결과.hwpx --preview 결과.html
+```
+
 ## 폴더 구성
 
 | 경로 | 내용 |
 |---|---|
 | `skill/hwpx-reader/` | 배포되는 스킬 본체(SKILL.md, scripts, references) |
-| `build.py` | 검사 후 `dist/hwpx-reader.zip` 생성 |
+| `skill/hwpx-writer/` | 양식 채우기 스킬(공통 코드는 빌드할 때 읽기 스킬에서 복사) |
+| `build.py` | 검사 후 `dist/hwpx-reader.zip`, `dist/hwpx-writer.zip` 생성 |
 | `tests/` | 단위 테스트와 샘플 문서 |
 | [`docs/설치가이드.md`](docs/설치가이드.md) | 플랫폼별 설치·관리자 배포 방법 |
 | [`docs/사용예시.md`](docs/사용예시.md) | 팀원용 질문 예시 |
@@ -23,7 +36,7 @@ ChatGPT·ChatGPT Work·Claude에 설치해서 쓰는 **한글(HWPX) 문서 읽�
 
 ```bash
 python3 -m unittest discover -s tests   # 테스트
-python3 build.py                        # dist/hwpx-reader.zip 생성
+python3 build.py                        # dist/ 에 zip 2개 생성
 ```
 
 스크립트를 직접 실행할 수도 있습니다.
