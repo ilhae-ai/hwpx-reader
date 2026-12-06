@@ -1,0 +1,11 @@
+# 설치 스크립트는 한글이 깨지지 않게 UTF-8 텍스트로, 늘 최신본을 받게 한다
+/skills/*.sh
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-cache
+
+/skills/*.ps1
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-cache
+
+/skills/*.zip
+  Cache-Control: no-cache

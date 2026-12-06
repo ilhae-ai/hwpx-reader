@@ -7,6 +7,15 @@ ChatGPT·ChatGPT Work·Claude에 설치해서 쓰는 **한글(HWPX) 문서 스�
 - 파이썬 표준 라이브러리만 사용하므로 설치할 패키지가 없습니다.
 - 구형 `.hwp`는 지원하지 않습니다. 한글에서 `.hwpx`로 저장해서 쓰면 됩니다.
 
+**소개·설치 페이지: https://hwpx.ilhae.ai**
+
+Claude Code·Codex에 한 줄로 설치(스킬 2종을 `~/.claude/skills`, `~/.codex/skills`에 넣음):
+
+```bash
+curl -fsSL https://hwpx.ilhae.ai/skills/install-skills.sh | zsh     # macOS·Linux
+irm https://hwpx.ilhae.ai/skills/install-skills.ps1 | iex            # Windows PowerShell
+```
+
 **내려받기: [hwpx-reader.zip](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-reader.zip) (읽기) · [hwpx-writer.zip](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-writer.zip) (양식 채우기·새 문서)** · 설치 방법은 [설치 가이드](docs/설치가이드.md), 질문 예시는 [사용 예시](docs/사용예시.md)를 보세요.
 
 ## 쓰기 스킬 hwpx-writer
@@ -37,6 +46,8 @@ python3 tools/build_templates.py                                           # 내
 | `tests/` | 단위 테스트와 샘플 문서 |
 | [`docs/설치가이드.md`](docs/설치가이드.md) | 플랫폼별 설치·관리자 배포 방법 |
 | [`docs/사용예시.md`](docs/사용예시.md) | 팀원용 질문 예시 |
+| `site/` | hwpx.ilhae.ai 소개 페이지와 설치 스크립트(`site/skills/install-skills.sh·.ps1`) |
+| `tools/build_site.py`, `cloudflare.config.ts` | 사이트 빌드(zip 포함 → `_site/`)와 Cloudflare 배포 설정. main에 push하면 자동 배포 |
 
 ## 사용법
 

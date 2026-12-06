@@ -1,0 +1,13 @@
+{
+  "name": "hwpx",
+  "private": true,
+  "type": "module",
+  "description": "hwpx.ilhae.ai 소개 페이지 배포용 (스킬 자체는 Python 표준 라이브러리만 씀)",
+  "scripts": {
+    "build": "python3 tools/build_site.py",
+    "deploy": "python3 tools/build_site.py && cf deploy _site"
+  },
+  "devDependencies": {
+    "cf": "^1.0.0-rc.6"
+  }
+}
