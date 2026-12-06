@@ -7,16 +7,16 @@ ChatGPT·ChatGPT Work·Claude에 설치해서 쓰는 **한글(HWPX) 문서 읽�
 - 읽기 전용입니다. 문서를 만들거나 편집하지 않습니다.
 - 구형 `.hwp`는 지원하지 않습니다. 한글에서 `.hwpx`로 저장해서 쓰면 됩니다.
 
-**내려받기: [hwpx-reader.zip](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-reader.zip) (읽기) · [hwpx-writer.zip](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-writer.zip) (양식 채우기)** · 설치 방법은 [설치 가이드](docs/설치가이드.md), 질문 예시는 [사용 예시](docs/사용예시.md)를 보세요.
+**내려받기: [hwpx-reader.zip](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-reader.zip) (읽기) · [hwpx-writer.zip](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-writer.zip) (양식 채우기·새 문서)** · 설치 방법은 [설치 가이드](docs/설치가이드.md), 질문 예시는 [사용 예시](docs/사용예시.md)를 보세요.
 
 ## 쓰기 스킬 hwpx-writer
 
 - **양식 채우기:** 받은 .hwpx 양식의 빈 표 칸·이름 붙은 칸·누름틀·○○ 자리표시·체크박스를 채워 **새 .hwpx로 저장**합니다. 원본 서식은 그대로 두고 글자만 바꿉니다.
-- **새 문서 만들기 (다음 릴리스, 한컴 확인 중):** 템플릿의 견본 문단(제목·장·□/ㅇ/- 항목·표)을 복제해 새 보고서를 만듭니다. 내장 `보고서` 템플릿이 있고, 팀 서식으로 직접 템플릿을 만들 수도 있습니다([템플릿 만들기](skill/hwpx-writer/references/template-guide.md)).
+- **새 문서 만들기:** 템플릿의 견본 문단(제목·장·□/ㅇ/- 항목·표)을 복제해 새 보고서를 만듭니다. 제목·소제목 상자에서 글자가 넘치면 상자를 넓히거나 글자를 줄여 한 줄에 맞춥니다. 내장 `보고서` 템플릿이 있고, 팀 서식으로 직접 템플릿을 만들 수도 있습니다([템플릿 만들기](skill/hwpx-writer/references/template-guide.md)).
 - 결과는 HTML 미리보기와 함께 받습니다.
 
 - 읽기 스킬과 따로 설치합니다. 공통 코드가 zip 안에 함께 들어 있어 혼자서도 동작합니다.
-- 빈 문서에서 새 서식을 만들지는 않습니다.
+- 새 문서는 템플릿 서식으로만 만듭니다. 템플릿에 없는 서식을 즉석에서 만들지는 않습니다.
 
 ```bash
 python3 skill/hwpx-writer/scripts/hwpx_fill.py slots 양식.hwpx               # 채울 자리 목록

@@ -100,6 +100,33 @@ class BuiltinReport(unittest.TestCase):
         self.assertEqual([e["error"] for e in report["errors"]], ["unknown_style", "bad_value", "bad_value"])
         self.assertFalse(os.path.exists(self.out))
 
+    def test_box_text_fits_one_line(self):
+        long_title = "2027년 AI 기반 업무혁신 추진계획(안)"
+        report = hwpx_new.make("보고서", {"blocks": [
+            {"style": "제목", "text": long_title},
+            {"style": "절", "번호": "2", "text": "추진 목표 및 기대 효과"},
+            {"style": "제목", "text": "짧은 제목"},
+            {"style": "제목", "text": "아주 긴 제목 " * 8},      # 많이 줄여야 하면 원래 크기로 두고 줄을 바꾼다
+        ]}, self.out)
+        self.assertTrue(report["ok"], report)
+        with zipfile.ZipFile(self.out) as z:
+            xml = z.read("Contents/section0.xml").decode()
+            header = z.read("Contents/header.xml").decode()
+        count = len(re.findall(r"<hh:charPr ", header))
+        self.assertIn(f'<hh:charProperties itemCnt="{count}"', header)
+
+        def height_of(text):
+            cid = re.search(r'charPrIDRef="(\d+)"[^>]*>\s*<hp:t>' + re.escape(text), xml).group(1)
+            return int(re.search(r'<hh:charPr id="%s"[^>]*height="(\d+)"' % cid, header).group(1))
+        self.assertLess(height_of(long_title), 3200)
+        self.assertEqual(height_of("짧은 제목"), 3200)
+        self.assertEqual(height_of("아주 긴 제목"), 3200)
+        # 절 상자(1행 표)는 글자 크기 대신 칸을 넓힌다
+        self.assertEqual(height_of("추진 목표 및 기대 효과"), 1600)
+        widths = [int(w) for w in re.findall(r'<hp:tbl [^>]*>.*?<hp:sz width="(\d+)"', xml, re.S)]
+        self.assertGreater(widths[1], 14230)
+        hwpx_core.load(self.out)
+
     def test_cli(self):
         content = os.path.join(self.tmp.name, "c.json")
         with open(content, "w", encoding="utf-8") as fh:

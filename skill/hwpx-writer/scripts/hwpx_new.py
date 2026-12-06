@@ -185,9 +185,95 @@ def resolve_template(name: str) -> str:
 # 블록 만들기
 # ---------------------------------------------------------------------------
 
+HEADER = "Contents/header.xml"
+FIT_MIN_SCALE = 0.6      # 상자 안 제목은 이 비율까지 글자를 줄여 한 줄에 맞춘다
+FIT_SAFETY = 0.9         # 글꼴마다 실제 너비가 달라 칸 폭의 90%만 쓴다고 보고 계산
+
+
+def _char_em(ch: str) -> Tuple[float, str]:
+    """글자 하나의 대략 너비(글자 크기 대비)와 언어 종류. 한글 글꼴의 보통 비율을 쓴 근사치다."""
+    if ch == " ":
+        return 0.5, "latin"
+    if ord(ch) < 0x2000:
+        return (0.7 if ch.isupper() else 0.6), "latin"
+    return 1.0, "hangul"
+
+
+class _CharShapes:
+    """header.xml의 글자 모양(charPr)을 읽고, 크기만 바꾼 사본을 추가한다(원문 텍스트를 직접 고쳐 저장)."""
+
+    def __init__(self, text: Optional[str]):
+        self.text = text
+        self.info: Dict[str, dict] = {}
+        self.added: Dict[Tuple[str, int], str] = {}
+        if not text:
+            return
+        for m in re.finditer(r"<hh:charPr\b[^>]*\bid=\"(\d+)\"[^>]*>.*?</hh:charPr>", text, re.S):
+            body = m.group(0)
+
+            def attr(tag, key, default):
+                t = re.search(r"<hh:%s\b[^>]*\b%s=\"(-?\d+)\"" % (tag, key), body)
+                return int(t.group(1)) if t else default
+            height = re.search(r"\bheight=\"(\d+)\"", body)
+            self.info[m.group(1)] = {
+                "xml": body, "height": int(height.group(1)) if height else 1000,
+                "ratio": {k: attr("ratio", k, 100) for k in ("hangul", "latin")},
+                "spacing": {k: attr("spacing", k, 0) for k in ("hangul", "latin")},
+                "relSz": {k: attr("relSz", k, 100) for k in ("hangul", "latin")},
+            }
+        self.next_id = max([int(k) for k in self.info] + [0]) + 1
+
+    def width(self, text: str, cid: str, height: Optional[int] = None) -> float:
+        """HWPUNIT 단위 대략 너비."""
+        cp = self.info.get(cid)
+        if cp is None:
+            return 0.0
+        h = height or cp["height"]
+        total = 0.0
+        for ch in text:
+            em, lang = _char_em(ch)
+            total += h * cp["relSz"][lang] / 100 * (em * cp["ratio"][lang] / 100 + cp["spacing"][lang] / 100)
+        return total
+
+    def resized(self, cid: str, height: int) -> str:
+        key = (cid, height)
+        if key not in self.added:
+            self.added[key] = str(self.next_id)
+            self.next_id += 1
+        return self.added[key]
+
+    def patched(self) -> Optional[str]:
+        if not self.added or not self.text:
+            return None
+        clones = []
+        for (cid, height), new_id in sorted(self.added.items(), key=lambda kv: int(kv[1])):
+            xml = self.info[cid]["xml"]
+            xml = re.sub(r"(<hh:charPr\b[^>]*\bid=\")\d+", lambda m: m.group(1) + new_id, xml, count=1)
+            xml = re.sub(r"(<hh:charPr\b[^>]*\bheight=\")\d+", lambda m: m.group(1) + str(height), xml, count=1)
+            clones.append(xml)
+        text = self.text.replace("</hh:charProperties>", "".join(clones) + "</hh:charProperties>", 1)
+        return re.sub(r'(<hh:charProperties\b[^>]*\bitemCnt=")(\d+)',
+                      lambda m: m.group(1) + str(int(m.group(2)) + len(clones)), text, count=1)
+
+
+def _body_width(tpl: "Template") -> int:
+    for s in tpl.ed.names:
+        for el in tpl.ed.roots[s].iter():
+            if local(el.tag) == "pagePr":
+                margin = first_child(el, "margin")
+                w = to_int(el.get("width"))
+                if margin is not None:
+                    w -= to_int(margin.get("left")) + to_int(margin.get("right")) + to_int(margin.get("gutter"))
+                return w
+    return 0
+
+
 class Builder:
     def __init__(self, tpl: Template):
         self.tpl = tpl
+        header = tpl.ed.pkg.read_bytes(HEADER).decode("utf-8") if tpl.ed.pkg.has(HEADER) else None
+        self.shapes = _CharShapes(header)
+        self.body_width = _body_width(tpl)
         ids = [to_int(el.get("id")) for s in tpl.ed.names for el in tpl.ed.roots[s].iter()
                if local(el.tag) in _SHAPE_TAGS]
         ids += [to_int(el.get("id")) for p in tpl.samples.values() for el in p.iter() if local(el.tag) in _SHAPE_TAGS]
@@ -218,9 +304,66 @@ class Builder:
         for key in set(_KEY.findall(subtree_text(clone))):
             value = b.get(key.strip(), "")
             replace_in(clone, "{{" + key + "}}", str(value))
+        if not self.tpl.is_table(style) and b.get("fit", True):
+            self._fit_boxes(clone)
         drop_linesegs(clone)
         self._renumber(clone)
         return clone
+
+    # 상자 안 글자 맞추기 ------------------------------------------------
+    def _lines(self, p: ET.Element) -> List[float]:
+        """문단의 줄마다 대략 너비(HWPUNIT). 줄바꿈(lineBreak)에서 줄을 나눈다."""
+        widths = [0.0]
+        for run in children(p, "run"):
+            cid = run.get("charPrIDRef", "0")
+            for t in children(run, "t"):
+                widths[-1] += self.shapes.width(t.text or "", cid)
+                for c in t:
+                    if local(c.tag) == "lineBreak":
+                        widths.append(0.0)
+                    widths[-1] += self.shapes.width(c.tail or "", cid)
+        return widths
+
+    def _fit_boxes(self, clone: ET.Element):
+        """제목 상자·소제목 칸처럼 표 칸에 든 글자가 넘치면, 칸(1행 표)을 본문 폭까지 넓히고
+        그래도 넘치면 글자 크기를 줄여 한 줄에 맞춘다. 많이 줄여야 하면 원래 크기로 두고 줄을 바꾼다."""
+        parent = {c: p for p in clone.iter() for c in p}
+        for tc in [el for el in clone.iter() if local(el.tag) == "tc"]:
+            sub, csz = first_child(tc, "subList"), first_child(tc, "cellSz")
+            if sub is None or csz is None:
+                continue
+            paras = [q for q in children(sub, "p") if subtree_text(q).strip()]
+            if not paras or any(local(x.tag) == "tbl" for q in paras for x in q.iter()):
+                continue
+            tbl = tc
+            while tbl is not None and local(tbl.tag) != "tbl":
+                tbl = parent.get(tbl)
+            margin = first_child(tc, "cellMargin") if tc.get("hasMargin") == "1" else None
+            if margin is None and tbl is not None:
+                margin = first_child(tbl, "inMargin")
+            pad = (to_int(margin.get("left")) + to_int(margin.get("right"))) if margin is not None else 0
+            avail = (to_int(csz.get("width")) - pad) * FIT_SAFETY
+            need = max(w for q in paras for w in self._lines(q))
+            if need <= avail or avail <= 0:
+                continue
+            sz = first_child(tbl, "sz") if tbl is not None else None
+            if sz is not None and to_int(tbl.get("rowCnt")) == 1 and self.body_width:
+                grow = int(min(need - avail, self.body_width - to_int(sz.get("width"))) / FIT_SAFETY) + 1
+                if grow > 0:
+                    csz.set("width", str(to_int(csz.get("width")) + grow))
+                    sz.set("width", str(to_int(sz.get("width")) + grow))
+                    avail += grow * FIT_SAFETY
+            if need <= avail:
+                continue
+            scale = avail / need
+            if scale < FIT_MIN_SCALE:
+                continue
+            for q in paras:
+                for run in children(q, "run"):
+                    cid = run.get("charPrIDRef", "0")
+                    if cid in self.shapes.info:
+                        height = int(self.shapes.info[cid]["height"] * scale) // 10 * 10
+                        run.set("charPrIDRef", self.shapes.resized(cid, height))
 
     def _table(self, clone: ET.Element, style: str, b: dict):
         tbl = next(el for el in clone.iter() if local(el.tag) == "tbl" and len(children(el, "tr")) >= 2
@@ -357,6 +500,9 @@ def make(template: str, content: dict, out: str, preview: Optional[str] = None) 
         extra["Contents/content.hpf"] = hpf.encode("utf-8")
     if tpl.ed.pkg.has("Preview/PrvText.txt"):
         extra["Preview/PrvText.txt"] = "\r\n".join(plain)[:1000].encode("utf-8")
+    header = builder.shapes.patched()
+    if header is not None:
+        extra[HEADER] = header.encode("utf-8")
     drop = {"Preview/PrvImage.png"}
     tpl.ed.save(out, extra=extra, drop=drop)
 
