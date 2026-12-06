@@ -149,6 +149,45 @@ class Fill(unittest.TestCase):
         code, _ = run_fill("fill", self.src, "--values", values, "-o", self.src)
         self.assertEqual(code, 1)
 
+    def test_bad_target_types_are_reported(self):
+        code, rep, out = self.fill([
+            {"cell": 5, "value": "x"},
+            {"label": ["성명"], "value": "x"},
+            {"label": "성명", "table": "1", "value": "x"},
+            {"cell": "표 1 (3,2)", "value": "x", "overwrite": "false"},
+            {"find": "○○○", "value": "x", "all": "true"},
+        ])
+        self.assertEqual(code, 1)
+        self.assertEqual([r.get("error") for r in rep["results"]],
+                         ["bad_target", "bad_target", "bad_target", "bad_value", "bad_value"])
+        self.assertFalse(os.path.exists(out))
+
+    def test_same_file_through_link_is_refused(self):
+        values = os.path.join(self.tmp.name, "v.json")
+        with open(values, "w", encoding="utf-8") as fh:
+            json.dump([{"find": "○○○", "value": "x"}], fh)
+        link = os.path.join(self.tmp.name, "다른이름.hwpx")
+        os.symlink(self.src, link)
+        code, _ = run_fill("fill", self.src, "--values", values, "-o", link)
+        self.assertEqual(code, 1)
+        with open(self.src, "rb") as fh:
+            self.assertEqual(fh.read(), self.src_bytes)
+
+    def test_saved_file_has_normal_permissions(self):
+        code, rep, out = self.fill([{"find": "○○○", "value": "x"}])
+        self.assertEqual(code, 0)
+        umask = os.umask(0)
+        os.umask(umask)
+        self.assertEqual(os.stat(out).st_mode & 0o777, 0o666 & ~umask)
+
+    def test_find_does_not_cross_line_break(self):
+        hp = "http://www.hancom.co.kr/hwpml/2011/paragraph"
+        para = ET.fromstring(f'<hp:p xmlns:hp="{hp}"><hp:run><hp:t>성명<hp:lineBreak/>홍길동 님</hp:t></hp:run></hp:p>')
+        self.assertEqual(hwpx_fill.replace_in_paragraph(para, "성명홍길동", "김철수", True), 0)
+        self.assertEqual(hwpx_fill.replace_in_paragraph(para, "홍길동", "김철수", True), 1)
+        t = para.find(".//{%s}t" % hp)
+        self.assertEqual((t.text, t[0].tail), ("성명", "김철수 님"))
+
     def test_slots_lists_ready_to_use_targets(self):
         code, text = run_fill("slots", self.src, "--format", "json")
         self.assertEqual(code, 0)

@@ -124,6 +124,7 @@ class BuiltinReport(unittest.TestCase):
             {"style": "절", "번호": "2", "text": "추진 목표 및 기대 효과"},
             {"style": "제목", "text": "짧은 제목"},
             {"style": "제목", "text": "아주 긴 제목 " * 8},      # 많이 줄여야 하면 원래 크기로 두고 줄을 바꾼다
+            {"style": "결론", "text": "가나다라마바사아자차" * 5},   # 긴 결론 문장도 작게 줄이지 않는다
         ]}, self.out)
         self.assertTrue(report["ok"], report)
         with zipfile.ZipFile(self.out) as z:
@@ -138,6 +139,7 @@ class BuiltinReport(unittest.TestCase):
         self.assertLess(height_of(long_title), 3200)
         self.assertEqual(height_of("짧은 제목"), 3200)
         self.assertEqual(height_of("아주 긴 제목"), 3200)
+        self.assertEqual(height_of("가나다라마바사아자차"), 1400)
         # 절 상자(1행 표)는 글자 크기 대신 칸을 넓힌다
         self.assertEqual(height_of("추진 목표 및 기대 효과"), 1600)
         widths = [int(w) for w in re.findall(r'<hp:tbl [^>]*>.*?<hp:sz width="(\d+)"', xml, re.S)]
@@ -186,6 +188,32 @@ class BuiltinReport(unittest.TestCase):
                 self.assertFalse(report["ok"])
                 self.assertEqual(report["errors"][0]["error"], "bad_value")
         self.assertFalse(os.path.exists(self.out))
+
+    def test_bad_content_types(self):
+        for content in ({"title": 2027, "blocks": [{"style": "본문", "text": "x"}]},
+                        {"fields": ["x"], "blocks": [{"style": "본문", "text": "x"}]}):
+            with self.subTest(content=content):
+                with self.assertRaises(hwpx_new.FillError):
+                    hwpx_new.make("보고서", content, self.out)
+        report = hwpx_new.make("보고서", {"blocks": [{"style": "본문", "text": "x", "header": 5},
+                                                      {"style": "절", "번호": None, "text": "{{그대로}} 둔다"}]}, self.out)
+        self.assertTrue(report["ok"], report)
+        texts = [x.text for x in hwpx_core.load(self.out).paragraphs]
+        self.assertNotIn("None", texts)
+        self.assertIn("{{그대로}} 둔다", texts)
+        self.assertEqual(report["leftover_markers"], ["{{그대로}}"])
+
+    def test_cli_refuses_to_overwrite_builtin_template(self):
+        content = os.path.join(self.tmp.name, "c.json")
+        with open(content, "w", encoding="utf-8") as fh:
+            json.dump(REPORT_CONTENT, fh, ensure_ascii=False)
+        target = hwpx_new.resolve_template("보고서")
+        with open(target, "rb") as fh:
+            before = fh.read()
+        code, _ = run_new("new", "--template", "보고서", "--content", content, "-o", target)
+        self.assertEqual(code, 1)
+        with open(target, "rb") as fh:
+            self.assertEqual(fh.read(), before)
 
     def test_cli(self):
         content = os.path.join(self.tmp.name, "c.json")

@@ -54,6 +54,7 @@ if not os.path.exists(os.path.join(_HERE, "hwpx_core.py")):  # 저장소에서 �
 from hwpx_core import HwpxError, children, first_child, load, local, to_int  # noqa: E402
 from hwpx_fill import (  # noqa: E402
     Editor, FillError, _line_breaks, _pieces, drop_linesegs, emit, emit_json, replace_in, replace_in_paragraph,
+    same_file,
 )
 
 TEMPLATE_DIR = os.path.join(os.path.dirname(_HERE), "templates")
@@ -188,7 +189,8 @@ def resolve_template(name: str) -> str:
 # ---------------------------------------------------------------------------
 
 HEADER = "Contents/header.xml"
-FIT_MIN_SCALE = 0.6      # 상자 안 제목은 이 비율까지 글자를 줄여 한 줄에 맞춘다
+FIT_MIN_SCALE = 0.6      # 상자 안 글자는 원래 크기의 60%까지 줄여 한 줄에 맞춘다
+FIT_MIN_HEIGHT = 1300    # 다만 13pt(본문 크기 정도)보다 작게는 줄이지 않는다. 더 줄여야 하면 줄을 바꾼다
 FIT_SAFETY = 0.9         # 글꼴마다 실제 너비가 달라 칸 폭의 90%만 쓴다고 보고 계산
 
 
@@ -296,6 +298,12 @@ class Builder:
             raise FillError("unknown_style", f"'{style}' 견본이 템플릿에 없습니다. 쓸 수 있는 것: {', '.join(self.tpl.samples)}, 쪽나눔")
         clone = copy.deepcopy(self.tpl.samples[style])
         clone.set("pageBreak", "0")
+        # 견본의 {{키}}를 먼저 채운다(사용자 글 속 {{…}}가 키로 오인되어 지워지지 않게)
+        for key in set(_KEY.findall(subtree_text(clone))):
+            value = b.get(key.strip())
+            if isinstance(value, (dict, list)):
+                raise FillError("bad_value", f"'{style}' 블록의 {key.strip()} 값은 글자나 숫자여야 합니다.")
+            replace_in(clone, "{{" + key + "}}", "" if value is None else str(value))
         if self.tpl.is_table(style):
             self._table(clone, style, b)
         else:
@@ -303,9 +311,6 @@ class Builder:
             if not isinstance(text, str):
                 raise FillError("bad_value", f"'{style}' 블록의 text는 문자열이어야 합니다.")
             replace_in(clone, self.tpl.markers[style], text)
-        for key in set(_KEY.findall(subtree_text(clone))):
-            value = b.get(key.strip(), "")
-            replace_in(clone, "{{" + key + "}}", str(value))
         if not self.tpl.is_table(style) and b.get("fit", True):
             self._fit_boxes(clone)
         drop_linesegs(clone)
@@ -358,7 +363,9 @@ class Builder:
             if need <= avail:
                 continue
             scale = avail / need
-            if scale < FIT_MIN_SCALE:
+            biggest = max([self.shapes.info[r.get("charPrIDRef", "0")]["height"] for q in paras
+                           for r in children(q, "run") if r.get("charPrIDRef", "0") in self.shapes.info] or [0])
+            if not biggest or scale < max(FIT_MIN_SCALE, FIT_MIN_HEIGHT / biggest):
                 continue
             for q in paras:
                 for run in children(q, "run"):
@@ -499,11 +506,26 @@ def merge_spans(data: List[List]) -> Dict[Tuple[int, int], Tuple[int, int]]:
 # 명령
 # ---------------------------------------------------------------------------
 
+def _plain_text(b: dict) -> str:
+    """미리보기 글(PrvText)용 블록 글자. 블록 검사를 통과한 뒤 부르지만 형식이 달라도 오류를 내지 않는다."""
+    if isinstance(b.get("text"), str) and b["text"]:
+        return b["text"]
+    head = b.get("header")
+    if isinstance(head, list) and head and isinstance(head[0], list):
+        head = head[0]
+    return " | ".join(str(x) for x in head) if isinstance(head, list) else ""
+
+
 def make(template: str, content: dict, out: str, preview: Optional[str] = None) -> dict:
     tpl = Template(resolve_template(template))
     blocks = content.get("blocks")
     if not isinstance(blocks, list) or not blocks:
         raise FillError("bad_content", "content에 blocks 목록이 있어야 합니다.")
+    if content.get("title") is not None and not isinstance(content.get("title"), str):
+        raise FillError("bad_content", "title은 문자열이어야 합니다.")
+    fields = content.get("fields") or {}
+    if not isinstance(fields, dict) or any(isinstance(v, (dict, list)) for v in fields.values()):
+        raise FillError("bad_content", "fields는 {\"이름\": \"값\"} 형태의 객체여야 합니다.")
     builder = Builder(tpl)
     made: List[ET.Element] = []
     errors = []
@@ -525,10 +547,7 @@ def make(template: str, content: dict, out: str, preview: Optional[str] = None) 
             el.set("pageBreak", "1")
             pending_break = False
         made.append(el)
-        head = b.get("header") or []
-        if head and isinstance(head[0], list):
-            head = head[0]
-        plain.append(b.get("text") or " | ".join(str(x) for x in head))
+        plain.append(_plain_text(b))
     if errors:
         return {"ok": False, "saved": None, "errors": errors}
 
@@ -538,7 +557,7 @@ def make(template: str, content: dict, out: str, preview: Optional[str] = None) 
         root.insert(index + k, el)
     missing_fields = []
     for key in tpl.fields:
-        value = (content.get("fields") or {}).get(key)
+        value = fields.get(key)
         if value is None:
             missing_fields.append(key)
             value = ""
@@ -617,7 +636,12 @@ def cmd_roles(args) -> int:
 
 
 def cmd_new(args) -> int:
-    if os.path.exists(args.template) and os.path.abspath(args.out) == os.path.abspath(args.template):
+    try:
+        template_path = resolve_template(args.template)
+    except FillError as exc:
+        emit(f"사용법 오류 [{exc.code}]: {exc.message}")
+        return 1
+    if same_file(args.out, template_path):
         emit("템플릿을 덮어쓰지 않습니다. -o에 다른 파일 이름을 주세요.")
         return 1
     try:

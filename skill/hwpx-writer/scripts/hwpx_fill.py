@@ -76,6 +76,16 @@ def _pieces(p: ET.Element) -> List[Tuple[ET.Element, str, ET.Element]]:
     return pieces
 
 
+def same_file(a: str, b: str) -> bool:
+    """두 경로가 같은 파일인지. 대소문자를 가리지 않는 디스크(macOS·Windows)와 바로가기 경로도 같은 파일로 본다."""
+    if os.path.realpath(a) == os.path.realpath(b):
+        return True
+    try:
+        return os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def _line_breaks(holder: ET.Element, attr: str, t: ET.Element):
     """조각 글자의 \n을 한글 줄바꿈 요소(hp:lineBreak)로 바꾼다."""
     text = getattr(holder, attr) or ""
@@ -101,13 +111,19 @@ def replace_in_paragraph(p: ET.Element, find: str, value: str, every: bool) -> i
     for tx in texts:
         starts.append(pos)
         pos += len(tx)
+    # 줄바꿈·탭 같은 요소 앞뒤에 걸친 일치는 건너뛴다(글자만 바꾸면 요소가 엉뚱한 자리에 남는다)
+    walls = [starts[k] for k, (_, attr, _) in enumerate(pieces) if attr == "tail"]
     hits = []
     i = joined.find(find)
     while i >= 0:
-        hits.append(i)
-        if not every:
-            break
-        i = joined.find(find, i + len(find))
+        if not any(i < w < i + len(find) for w in walls):
+            hits.append(i)
+            if not every:
+                break
+        i = joined.find(find, i + 1)
+    if not hits:
+        return 0
+    hits = [h for k, h in enumerate(hits) if k == 0 or h >= hits[k - 1] + len(find)]
     touched = []
     for hit in reversed(hits):          # 뒤에서부터 바꿔야 앞쪽 위치가 유지된다
         end = hit + len(find)
@@ -345,6 +361,9 @@ class Editor:
                     new.compress_type = zipfile.ZIP_STORED if info.filename == "mimetype" else info.compress_type
                     new.external_attr = info.external_attr
                     z.writestr(new, data)
+            umask = os.umask(0)
+            os.umask(umask)
+            os.chmod(tmp, 0o666 & ~umask)   # 임시 파일은 0600으로 만들어지므로 보통 파일 권한으로 바꾼다
             os.replace(tmp, out)
         finally:
             if os.path.exists(tmp):
@@ -394,14 +413,22 @@ def apply_one(ed: Editor, doc: Document, item: dict) -> dict:
     value = item.get("value")
     if not isinstance(value, str):
         raise FillError("bad_value", "value는 문자열이어야 합니다.")
-    overwrite = bool(item.get("overwrite"))
+    for key in ("overwrite", "all"):
+        if key in item and not isinstance(item[key], bool):
+            raise FillError("bad_value", f"{key}는 true 또는 false여야 합니다(따옴표 없이).")
+    for key in ("cell", "label", "name"):
+        if key in item and (not isinstance(item[key], str) or not item[key].strip()):
+            raise FillError("bad_target", f"{key}는 비어 있지 않은 문자열이어야 합니다.")
+    if "table" in item and (isinstance(item["table"], bool) or not isinstance(item["table"], int)):
+        raise FillError("bad_target", "table은 표 번호(숫자)여야 합니다.")
+    overwrite = item.get("overwrite", False)
     if "find" in item:
         find = item["find"]
         if not isinstance(find, str) or not find:
             raise FillError("bad_target", "find는 비어 있지 않은 문자열이어야 합니다.")
-        n = ed.replace(find, value, bool(item.get("all")))
+        n = ed.replace(find, value, item.get("all", False))
         if not n:
-            raise FillError("not_found", f"'{find}'을(를) 찾지 못했습니다(여러 서식에 걸쳐 나뉜 글자는 찾지 못할 수 있음).")
+            raise FillError("not_found", f"'{find}'을(를) 찾지 못했습니다(줄바꿈·탭을 사이에 둔 글자와 표 칸 경계를 넘는 글자는 찾지 않음).")
         return {"where": f"본문 글자 '{find}'", "before": find, "count": n}
     if "name" in item:
         name = item["name"]
@@ -507,7 +534,7 @@ def load_values(path: str) -> List[dict]:
 
 
 def cmd_fill(args) -> int:
-    if os.path.abspath(args.out) == os.path.abspath(args.file):
+    if same_file(args.out, args.file):
         emit("원본을 덮어쓰지 않습니다. -o에 다른 파일 이름을 주세요.")
         return 1
     try:
