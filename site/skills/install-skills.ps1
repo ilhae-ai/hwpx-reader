@@ -38,7 +38,10 @@ if (-not $Target) {
     # 둘 다 없으면 묻지 않고 끝낸다 (웹·앱 채팅만 쓰는 사람에게 필요 없는 설치를 하지 않게)
     Write-Host '이 컴퓨터에서 Claude Code·Codex 를 찾지 못해 설치하지 않았어요.'
     Write-Host '  이 명령은 Claude Code·Codex 전용이에요. 웹·앱 채팅에서는 아래처럼 zip 을 올려 쓰세요.'
-    Write-Host '  나중에 Claude Code·Codex 를 설치했다면 이 명령을 다시 실행하세요.'
+    Write-Host '  Claude Code·Codex 를 쓰려면 먼저 설치하세요(각 회사의 계정·요금제가 필요해요):'
+    Write-Host '    Claude Code: https://code.claude.com/docs/ko/quickstart'
+    Write-Host '    Codex:       https://developers.openai.com/codex/cli'
+    Write-Host '  설치한 뒤 이 명령을 다시 실행하세요.'
     $Target = 'none'
   }
 }

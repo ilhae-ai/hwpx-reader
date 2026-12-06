@@ -50,7 +50,10 @@ if [ -z "$TARGET" ]; then
     # 둘 다 없으면 묻지 않고 끝낸다 (웹·앱 채팅만 쓰는 사람에게 필요 없는 설치를 하지 않게)
     say "이 컴퓨터에서 Claude Code·Codex 를 찾지 못해 설치하지 않았어요."
     say "  이 명령은 Claude Code·Codex 전용이에요. 웹·앱 채팅에서는 아래처럼 zip 을 올려 쓰세요."
-    say "  나중에 Claude Code·Codex 를 설치했다면 이 명령을 다시 실행하세요."
+    say "  Claude Code·Codex 를 쓰려면 먼저 설치하세요(각 회사의 계정·요금제가 필요해요):"
+    say "    Claude Code: https://code.claude.com/docs/ko/quickstart"
+    say "    Codex:       https://developers.openai.com/codex/cli"
+    say "  설치한 뒤 이 명령을 다시 실행하세요."
     TARGET=none
   fi
 fi
