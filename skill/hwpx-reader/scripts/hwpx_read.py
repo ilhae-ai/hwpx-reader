@@ -7,6 +7,7 @@
     python3 hwpx_read.py tables    문서.hwpx            # 모든 표를 행·열 격자로
     python3 hwpx_read.py structure 문서.hwpx            # 빈칸·양식 필드·서식 통계
     python3 hwpx_read.py check     문서.hwpx            # 공문 표기 점검
+    python3 hwpx_read.py preview   문서.hwpx -o 미리보기.html  # 문서 모양을 HTML로 저장
 
 공통 옵션: --format md|json (기본 md)
 종료 코드: 0 정상, 2 읽기 실패(안내 메시지 출력), 1 사용법 오류
@@ -25,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from hwpx_core import Document, HwpxError, Table, load, text_char_count  # noqa: E402
 import hwpx_analyze  # noqa: E402
+import hwpx_preview  # noqa: E402
 
 MERGE_LEGEND = "(← 왼쪽 칸과 병합됨, ↑ 위 칸과 병합됨)"
 
@@ -425,10 +427,39 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rule", action="append", help="특정 규칙만 검사(여러 번 지정 가능)")
     p.add_argument("--max-items", type=int, default=300, help="최대 표시 건수")
     p.add_argument("--strict", action="store_true", help="공문이 아니어도 공문 기준 심각도 그대로 적용")
+    p = add("preview", "문서 모양을 HTML 미리보기 파일로 저장")
+    p.add_argument("--out", "-o", help="저장할 .html 경로(기본: 현재 폴더의 '<파일이름>_미리보기.html')")
+    p.add_argument("--no-images", action="store_true", help="그림을 넣지 않고 자리만 표시(파일 크기 줄이기)")
     return ap
 
 
-COMMANDS = {"info": cmd_info, "text": cmd_text, "tables": cmd_tables, "structure": cmd_structure, "check": cmd_check}
+def cmd_preview(doc: Document, args) -> int:
+    html_text, stats = hwpx_preview.render(args.file, images=not args.no_images)
+    out = args.out or f"{os.path.splitext(os.path.basename(args.file))[0]}_미리보기.html"
+    folder = os.path.dirname(os.path.abspath(out))
+    os.makedirs(folder, exist_ok=True)
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(html_text)
+    result = {"ok": True, "file": os.path.abspath(out), **stats}
+    if args.format == "json":
+        emit_json(result)
+        return 0
+    lines = [
+        "# 미리보기 저장",
+        "",
+        f"- 파일: {result['file']} ({stats['html_bytes'] / 1024:,.0f}KB)",
+        f"- 쪽 단위: {stats['pages']} (문서에 넣은 쪽 나눔 기준)",
+        f"- 표 {stats['tables']}개, 글상자 {stats['textboxes']}개, 그림 {stats['images']}개",
+    ]
+    if stats["images_skipped"]:
+        lines.append(f"- 표시하지 못한 그림 {stats['images_skipped']}개(지원하지 않는 형식·용량 초과·--no-images): 자리만 표시")
+    lines.append("- 근사치 미리보기입니다. 자동 쪽 나눔·글꼴·떠 있는 개체 위치는 한컴오피스와 다를 수 있습니다.")
+    emit("\n".join(lines))
+    return 0
+
+
+COMMANDS = {"info": cmd_info, "text": cmd_text, "tables": cmd_tables, "structure": cmd_structure, "check": cmd_check,
+            "preview": cmd_preview}
 
 
 def main(argv: Optional[List[str]] = None) -> int:

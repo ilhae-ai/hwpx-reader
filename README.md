@@ -1,7 +1,7 @@
 # hwpx-reader
 
 ChatGPT·ChatGPT Work·Claude에 설치해서 쓰는 **한글(HWPX) 문서 읽기·분석 스킬**입니다.
-첨부한 `.hwpx` 파일을 읽고 요약, 표 추출(CSV), 양식 빈칸 찾기, 공문 표기 점검을 합니다.
+첨부한 `.hwpx` 파일을 읽고 요약, 표 추출(CSV), 양식 빈칸 찾기, 공문 표기 점검, 문서 모양 미리보기(HTML)를 합니다.
 
 - 파이썬 표준 라이브러리만 사용하므로 설치할 패키지가 없습니다.
 - 읽기 전용입니다. 문서를 만들거나 편집하지 않습니다.
@@ -34,6 +34,7 @@ python3 skill/hwpx-reader/scripts/hwpx_read.py text      문서.hwpx [--sections
 python3 skill/hwpx-reader/scripts/hwpx_read.py tables    문서.hwpx [--table N] [--csv-dir 폴더] [--fill-merged]
 python3 skill/hwpx-reader/scripts/hwpx_read.py structure 문서.hwpx
 python3 skill/hwpx-reader/scripts/hwpx_read.py check     문서.hwpx [--strict] [--rule 코드]
+python3 skill/hwpx-reader/scripts/hwpx_read.py preview   문서.hwpx [-o 미리보기.html] [--no-images]
 ```
 
 모든 명령은 `--format json`을 지원합니다.

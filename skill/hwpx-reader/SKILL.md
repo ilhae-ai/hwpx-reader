@@ -1,6 +1,6 @@
 ---
 name: hwpx-reader
-description: "첨부된 한글(한컴오피스) HWPX 문서(.hwpx)를 읽고 분석한다. 요약·핵심 정리, 표 데이터 추출(병합 칸 포함, CSV), 양식의 빈칸·서식 구조 분석, 공문서 표기(날짜·시간·금액·붙임) 점검에 사용한다. 사용자가 .hwpx 파일을 첨부했거나 한글 파일·한컴 문서·공문·보도자료·계획서의 내용을 물을 때 사용한다. Reads and analyzes Korean Hancom HWPX documents. 문서 생성·편집은 하지 않는다."
+description: "첨부된 한글(한컴오피스) HWPX 문서(.hwpx)를 읽고 분석한다. 요약·핵심 정리, 표 데이터 추출(병합 칸 포함, CSV), 양식의 빈칸·서식 구조 분석, 공문서 표기(날짜·시간·금액·붙임) 점검, 문서 모양을 HTML로 미리 보기에 사용한다. 사용자가 .hwpx 파일을 첨부했거나 한글 파일·한컴 문서·공문·보도자료·계획서의 내용을 물을 때 사용한다. Reads and analyzes Korean Hancom HWPX documents. 문서 생성·편집은 하지 않는다."
 ---
 
 # HWPX 문서 읽기·분석
@@ -35,6 +35,7 @@ python3 scripts/hwpx_read.py info  "/경로/문서.hwpx"
 | 표 뽑기, 엑셀로, 표 비교 | `tables` (필요하면 `--csv-dir`) | playbook의 "표" 절 |
 | 빈칸이 어디인지, 양식 구조, 서식·글꼴·여백 | `structure` | playbook의 "양식" 절 |
 | 공문 표기 점검, 오탈자·표기 검토 | `check` (+ 판단에 필요하면 `text`) | playbook의 "점검" 절 |
+| 문서 모양 보기, 미리보기, 옆 화면에 띄워줘 | `preview` | 아래 "미리보기" |
 
 ```bash
 python3 scripts/hwpx_read.py text      "/경로/문서.hwpx"                  # 본문. 표는 제자리에 마크다운으로
@@ -43,6 +44,7 @@ python3 scripts/hwpx_read.py tables    "/경로/문서.hwpx" --table 2        # 
 python3 scripts/hwpx_read.py tables    "/경로/문서.hwpx" --csv-dir /mnt/data/표  # 표마다 CSV(엑셀 호환) 저장
 python3 scripts/hwpx_read.py structure "/경로/문서.hwpx"
 python3 scripts/hwpx_read.py check     "/경로/문서.hwpx"                  # 공문이 아니면 심각도를 낮춰 보고
+python3 scripts/hwpx_read.py preview   "/경로/문서.hwpx" -o "/출력폴더/문서_미리보기.html"  # 문서 모양을 HTML로
 ```
 
 - 모든 명령은 `--format json`으로 구조화된 결과를 낼 수 있다. 기본값은 사람이 읽기 좋은 마크다운이다.
@@ -50,6 +52,15 @@ python3 scripts/hwpx_read.py check     "/경로/문서.hwpx"                  # 
 - 답변 형식과 판단 기준은 [references/analysis-playbook.md](references/analysis-playbook.md)를 읽고 따른다.
 - 공문 표기 점검 결과를 해석할 때는 [references/gonmun-rules.md](references/gonmun-rules.md)를 참고한다.
 - 출력에 이상한 점이 있으면(표가 비어 보임, 순서가 어색함) [references/hwpx-format.md](references/hwpx-format.md)를 참고한다.
+
+### 미리보기
+
+`preview`는 문서를 다시 읽어 용지·여백, 글꼴·크기·굵게·색, 표(병합·테두리·배경), 그림, 글상자, 머리말·각주를 HTML 파일 하나로 그린다. 스크립트가 없는 정적 페이지다.
+
+- 사용자에게 보이는 출력 폴더에 저장한다. Claude는 `/mnt/user-data/outputs/`, ChatGPT는 `/mnt/data/`에 저장한다. 그 밖의 환경에서는 현재 폴더에 저장한다.
+- 저장한 HTML 파일을 사용자에게 건넨다. 플랫폼이 HTML을 옆 화면에 보여 주면 그곳에서 보라고 안내한다. 그렇지 않으면 내려받아 브라우저로 열라고 안내한다.
+- 결과 파일이 10MB를 넘으면 `--no-images`로 다시 만든다. 이때 그림은 자리만 표시된다.
+- **근사치**임을 함께 알린다. 문서에 직접 넣은 쪽 나눔만 반영하며, 자동 쪽 나눔은 반영하지 않는다. 한컴 전용 글꼴은 비슷한 글꼴로 대신 보이고, 그림 위에 떠 있는 글상자 같은 개체는 본문 흐름 속에 놓인다. 최종 모양은 한컴오피스에서 확인하라고 안내한다.
 
 ## 3. 출력 기호 읽는 법
 

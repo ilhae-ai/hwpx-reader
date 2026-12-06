@@ -1,0 +1,463 @@
+"""HWPX → HTML 미리보기 (표준 라이브러리만 사용).
+
+문서를 다시 읽어 용지·여백, 문단(정렬·들여쓰기·줄 간격), 글자모양(크기·굵게·색),
+표(병합·테두리·배경), 그림(문서 안 이미지), 글상자, 머리말·꼬리말, 각주를 HTML 한 파일로 그린다.
+미리보기는 근사치다. 쪽 나눔은 문서에 명시된 쪽 나눔만 반영하고, 개체의 떠 있는 위치는 본문 흐름에 놓는다.
+
+보안: 문서 안 글자는 모두 HTML 이스케이프하고, 색상·글꼴 이름·크기는 형식을 검사한 뒤에만 CSS에 넣는다.
+결과 HTML에는 스크립트가 없다.
+"""
+
+from __future__ import annotations
+
+import base64
+import html
+import os
+import re
+from typing import Dict, List, Optional
+
+from hwpx_core import (
+    Document, HwpxError, Package, children, first_child, first_desc, load, local, to_int,
+)
+
+MAX_IMAGE_BYTES = 8 * 1024 * 1024          # 그림 하나
+MAX_TOTAL_IMAGE_BYTES = 25 * 1024 * 1024   # 미리보기에 넣는 그림 합계
+_IMAGE_TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
+                "bmp": "image/bmp", "webp": "image/webp"}
+_SHAPES = {"rect", "ellipse", "polygon", "arc", "curve", "connectLine", "line", "container", "textart"}
+_COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_ALIGN = {"LEFT": "left", "RIGHT": "right", "CENTER": "center", "JUSTIFY": "justify",
+          "DISTRIBUTE": "justify", "DISTRIBUTE_SPACE": "justify"}
+_BORDER = {"SOLID": "solid", "DASH": "dashed", "DOT": "dotted", "DASH_DOT": "dashed",
+           "DASH_DOT_DOT": "dashed", "LONG_DASH": "dashed", "CIRCLE": "dotted",
+           "DOUBLE_SLIM": "double", "SLIM_THICK": "double", "THICK_SLIM": "double",
+           "SLIM_THICK_SLIM": "double", "WAVE": "solid", "DOUBLE_WAVE": "double"}
+
+
+def pt(hwpunit) -> str:
+    """HWPUNIT(1/7200 inch) → pt 문자열. 7200/72 = 100이므로 100으로 나눈다."""
+    return f"{to_int(hwpunit) / 100:.2f}pt"
+
+
+def esc(text: str) -> str:
+    return html.escape(text, quote=True)
+
+
+def safe_color(value: str) -> Optional[str]:
+    return value if value and _COLOR.match(value) else None
+
+
+def safe_font(face: str) -> str:
+    face = re.sub(r"[^\w\s가-힣·\-]", "", face or "").strip()[:40]
+    generic = "serif" if any(k in face for k in ("명조", "바탕", "Batang", "Myeongjo", "궁서")) else "sans-serif"
+    # style="..." 속성 안에 들어가므로 작은따옴표만 쓴다.
+    fallback = ("'Noto Serif KR','AppleMyungjo','Batang',serif" if generic == "serif"
+                else "'Malgun Gothic','Apple SD Gothic Neo','Noto Sans KR',sans-serif")
+    return f"'{face}',{fallback}" if face else fallback
+
+
+def _border_css(el) -> str:
+    if el is None:
+        return "none"
+    kind = el.get("type", "NONE")
+    if kind == "NONE":
+        return "none"
+    style = _BORDER.get(kind, "solid")
+    m = re.match(r"([\d.]+)\s*mm", el.get("width", "0.1 mm"))
+    px = float(m.group(1)) * 96 / 25.4 if m else 1
+    px = max(3 if style == "double" else 1, round(px))
+    color = safe_color(el.get("color", "")) or "#000000"
+    return f"{px}px {style} {color}"
+
+
+class _Styles:
+    """header.xml에서 미리보기에 필요한 서식만 읽는다."""
+
+    def __init__(self, root):
+        self.fonts: Dict[str, str] = {}
+        self.char: Dict[str, str] = {}
+        self.char_size: Dict[str, float] = {}
+        self.para: Dict[str, dict] = {}
+        self.border: Dict[str, dict] = {}
+        if root is None:
+            return
+        for el in root.iter():
+            if local(el.tag) == "fontface" and el.get("lang") == "HANGUL":
+                self.fonts = {f.get("id", ""): f.get("face", "") for f in el if local(f.tag) == "font"}
+        for el in root.iter():
+            name = local(el.tag)
+            if name == "charPr":
+                self._char(el)
+            elif name == "paraPr":
+                self._para(el)
+            elif name == "borderFill":
+                self._border(el)
+
+    def _char(self, el):
+        size = to_int(el.get("height"), 1000) / 100
+        css = [f"font-size:{size:.1f}pt"]
+        ref = first_child(el, "fontRef")
+        if ref is not None:
+            css.append(f"font-family:{safe_font(self.fonts.get(ref.get('hangul', ''), ''))}")
+        color = safe_color(el.get("textColor", ""))
+        if color and color.upper() != "#000000":
+            css.append(f"color:{color}")
+        shade = safe_color(el.get("shadeColor", ""))
+        if shade and shade.upper() != "#FFFFFF":
+            css.append(f"background:{shade}")
+        if first_child(el, "bold") is not None:
+            css.append("font-weight:bold")
+        if first_child(el, "italic") is not None:
+            css.append("font-style:italic")
+        deco = []
+        u = first_child(el, "underline")
+        if u is not None and u.get("type", "NONE") != "NONE":
+            deco.append("underline")
+        s = first_child(el, "strikeout")
+        # 한글은 취소선이 없어도 shape="3D"를 기본값으로 저장하므로 실제 선 모양일 때만 취소선으로 본다.
+        if s is not None and s.get("shape", "NONE") in _BORDER:
+            deco.append("line-through")
+        if deco:
+            css.append("text-decoration:" + " ".join(deco))
+        sp = first_child(el, "spacing")
+        gap = to_int(sp.get("hangul")) if sp is not None else 0
+        if gap:
+            # 자간(글자 크기 대비 %). 브라우저 대체 글꼴은 한컴 글꼴보다 넓어 좁힌 자간을 그대로 쓰면 겹치므로 절반만 반영한다.
+            em = gap / 100 if gap > 0 else max(gap / 200, -0.06)
+            css.append(f"letter-spacing:{em:.3f}em")
+        self.char[el.get("id", "")] = ";".join(css)
+        self.char_size[el.get("id", "")] = size
+
+    def _para(self, el):
+        align = first_child(el, "align")
+        margin = first_desc(el, "margin")          # hp:switch의 첫 case(=한글 2016 이후 값)
+        spacing = first_desc(el, "lineSpacing")
+        m = {}
+        if margin is not None:
+            for c in margin:
+                m[local(c.tag)] = to_int(c.get("value"))
+        css = []
+        a = _ALIGN.get(align.get("horizontal", "") if align is not None else "", "")
+        if a:
+            css.append(f"text-align:{a}")
+        left, intent = m.get("left", 0), m.get("intent", 0)
+        if intent < 0:   # 내어쓰기: 첫 줄은 left, 나머지는 left+|intent|
+            css.append(f"padding-left:{pt(left - intent)};text-indent:{pt(intent)}")
+        else:
+            if left:
+                css.append(f"padding-left:{pt(left)}")
+            if intent:
+                css.append(f"text-indent:{pt(intent)}")
+        if m.get("right"):
+            css.append(f"padding-right:{pt(m['right'])}")
+        if m.get("prev"):
+            css.append(f"margin-top:{pt(m['prev'])}")
+        if m.get("next"):
+            css.append(f"margin-bottom:{pt(m['next'])}")
+        if spacing is not None:
+            kind, value = spacing.get("type", "PERCENT"), to_int(spacing.get("value"), 160)
+            if kind == "PERCENT" and 0 < value <= 500:
+                # 한글은 글자 높이 기준이라 100% 미만도 겹치지 않는다. 브라우저는 글꼴 여백이 커서 겹치므로 하한을 둔다.
+                css.append(f"line-height:{max(value, 105) / 100:.2f}")
+            elif kind in ("FIXED", "AT_LEAST") and 0 < value <= 20000:
+                css.append(f"line-height:{pt(value)}")
+            elif kind == "BETWEEN_LINES" and 0 <= value <= 20000:
+                css.append(f"line-height:calc(1.05em + {pt(value)})")
+        self.para[el.get("id", "")] = {"css": ";".join(css), "align": a}
+
+    def _border(self, el):
+        sides = {}
+        for side in ("left", "right", "top", "bottom"):
+            sides[side] = _border_css(first_child(el, f"{side}Border"))
+        brush = first_desc(el, "winBrush")
+        fill = safe_color(brush.get("faceColor", "")) if brush is not None else None
+        self.border[el.get("id", "")] = {"sides": sides, "fill": fill}
+
+    def cell_css(self, border_id: str) -> str:
+        b = self.border.get(border_id)
+        if not b:
+            return "border:1px solid #000"
+        css = [f"border-{k}:{v}" for k, v in b["sides"].items()]
+        if b["fill"] and b["fill"].upper() != "#FFFFFF":
+            css.append(f"background:{b['fill']}")
+        return ";".join(css)
+
+
+class _Renderer:
+    def __init__(self, doc: Document, pkg: Package, styles: _Styles, images: bool):
+        self.doc = doc
+        self.pkg = pkg
+        self.st = styles
+        self.images = images
+        self.image_bytes = 0
+        self.bin = {b["id"]: b for b in doc.bin_items}
+        self.stats = {"pages": 0, "tables": 0, "images": 0, "images_skipped": 0, "textboxes": 0}
+        self.notes: List[str] = []
+        self.header_html = ""
+        self.footer_html = ""
+
+    # 문단 --------------------------------------------------------------
+    def paragraphs(self, parent) -> str:
+        return "".join(self.paragraph(p) for p in parent if local(p.tag) == "p")
+
+    def paragraph(self, p) -> str:
+        para = self.st.para.get(p.get("paraPrIDRef", ""), {"css": ""})
+        out: List[str] = []
+        size = None
+        for child in p:
+            name = local(child.tag)
+            if name == "run":
+                cp = child.get("charPrIDRef", "")
+                size = size or self.st.char_size.get(cp)
+                inner = "".join(self.inline(el) for el in child)
+                if inner:
+                    out.append(f'<span style="{self.st.char.get(cp, "")}">{inner}</span>')
+            elif name not in ("linesegarray",):
+                out.append(self.inline(child))
+        body = "".join(out)
+        if not body.strip():
+            body = "&nbsp;"
+        style = para["css"]
+        if size:
+            style = f"font-size:{size:.1f}pt;{style}"
+        return f'<div class="p" style="{style}">{body}</div>'
+
+    def inline(self, el) -> str:
+        name = local(el.tag)
+        if name == "t":
+            return self.text(el)
+        if name == "tbl":
+            return self.table(el)
+        if name == "pic":
+            return self.picture(el)
+        if name == "equation":
+            script = first_desc(el, "script")
+            text = "".join(script.itertext()).strip() if script is not None else ""
+            return f'<span class="eq" title="수식">{esc(text)}</span>'
+        if name == "ctrl":
+            return "".join(self.control(c) for c in el)
+        if name in _SHAPES:
+            return self.shape(el)
+        if name in ("linesegarray", "secPr"):
+            return ""
+        return "".join(self.inline(c) for c in el)
+
+    def text(self, t) -> str:
+        parts = [esc(t.text or "")]
+        for c in t:
+            tag = local(c.tag)
+            if tag == "tab":
+                parts.append('<span class="tab"></span>')
+            elif tag == "lineBreak":
+                parts.append("<br>")
+            elif tag in ("fwSpace", "nbSpace"):
+                parts.append("&nbsp;")
+            elif tag == "hyphen":
+                parts.append("-")
+            parts.append(esc(c.tail or ""))
+        return "".join(parts)
+
+    def control(self, c) -> str:
+        name = local(c.tag)
+        if name in ("header", "footer"):
+            sub = first_child(c, "subList")
+            content = self.paragraphs(sub) if sub is not None else ""
+            if name == "header" and not self.header_html:
+                self.header_html = content
+            elif name == "footer" and not self.footer_html:
+                self.footer_html = content
+            return ""
+        if name in ("footNote", "endNote"):
+            kind = "각주" if name == "footNote" else "미주"
+            number = len(self.notes) + 1
+            sub = first_child(c, "subList")
+            content = self.paragraphs(sub) if sub is not None else ""
+            self.notes.append(f'<div class="note"><b>{kind} {number})</b> {content}</div>')
+            return f'<sup class="noteref">{number})</sup>'
+        return ""
+
+    def shape(self, el) -> str:
+        out = []
+        for c in el:
+            cname = local(c.tag)
+            if cname == "drawText":
+                self.stats["textboxes"] += 1
+                sub = first_child(c, "subList")
+                inner = self.paragraphs(sub) if sub is not None else ""
+                sz = first_child(el, "sz")
+                width = f"width:{pt(sz.get('width'))};" if sz is not None and to_int(sz.get("width")) else ""
+                out.append(f'<div class="textbox" style="{width}">{inner}</div>')
+            elif cname in _SHAPES or cname in ("pic", "tbl", "equation"):
+                out.append(self.inline(c))
+        return "".join(out)
+
+    # 그림 ----------------------------------------------------------------
+    def picture(self, el) -> str:
+        img = first_desc(el, "img")
+        ref = img.get("binaryItemIDRef", "") if img is not None else ""
+        sz = first_child(el, "curSz")
+        if sz is None or not to_int(sz.get("width")):
+            sz = first_child(el, "sz")
+        w = to_int(sz.get("width")) if sz is not None else 0
+        h = to_int(sz.get("height")) if sz is not None else 0
+        size = (f"width:{pt(w)};height:{pt(h)};" if w and h else "")
+        item = self.bin.get(ref)
+        uri = self._image_uri(item) if (item and self.images) else None
+        if uri:
+            self.stats["images"] += 1
+            return f'<img class="pic" style="{size}" src="{uri}" alt="그림 {esc(ref)}">'
+        self.stats["images_skipped"] += 1
+        label = esc(f"그림 {ref}" if ref else "그림")
+        return f'<span class="pic missing" style="{size}">{label}</span>'
+
+    def _image_uri(self, item: dict) -> Optional[str]:
+        href = item.get("href", "")
+        ext = href.rsplit(".", 1)[-1].lower() if "." in href else ""
+        mime = _IMAGE_TYPES.get(ext)
+        if not mime or not self.pkg.has(href):
+            return None
+        size = self.pkg.infos[href].file_size
+        if size > MAX_IMAGE_BYTES or self.image_bytes + size > MAX_TOTAL_IMAGE_BYTES:
+            return None
+        try:
+            data = self.pkg.read_bytes(href, limit=MAX_IMAGE_BYTES)
+        except HwpxError:
+            return None
+        self.image_bytes += len(data)
+        return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+    # 표 ------------------------------------------------------------------
+    def table(self, tbl) -> str:
+        self.stats["tables"] += 1
+        number = self.stats["tables"]
+        sz = first_child(tbl, "sz")
+        pos = first_child(tbl, "pos")
+        css = []
+        if sz is not None and to_int(sz.get("width")):
+            css.append(f"width:{pt(sz.get('width'))}")
+        inline = pos is not None and pos.get("treatAsChar") == "1"
+        if not inline:
+            css.append("display:table")
+            if pos is not None and pos.get("horzAlign") == "CENTER":
+                css.append("margin-left:auto;margin-right:auto")
+            elif pos is not None and pos.get("horzAlign") == "RIGHT":
+                css.append("margin-left:auto")
+        rows = []
+        for tr in children(tbl, "tr"):
+            cells = []
+            for tc in children(tr, "tc"):
+                span = first_child(tc, "cellSpan")
+                rs = max(1, to_int(span.get("rowSpan"), 1)) if span is not None else 1
+                cs = max(1, to_int(span.get("colSpan"), 1)) if span is not None else 1
+                attrs = (f' rowspan="{rs}"' if rs > 1 else "") + (f' colspan="{cs}"' if cs > 1 else "")
+                cell_css = [self.st.cell_css(tc.get("borderFillIDRef", ""))]
+                csz = first_child(tc, "cellSz")
+                if csz is not None and to_int(csz.get("width")):
+                    cell_css.append(f"width:{pt(csz.get('width'))}")
+                if csz is not None and to_int(csz.get("height")):
+                    cell_css.append(f"height:{pt(csz.get('height'))}")
+                margin = first_child(tc, "cellMargin")
+                if margin is not None:
+                    cell_css.append("padding:" + " ".join(pt(margin.get(k)) for k in ("top", "right", "bottom", "left")))
+                sub = first_child(tc, "subList")
+                if sub is not None:
+                    va = {"TOP": "top", "BOTTOM": "bottom"}.get(sub.get("vertAlign", ""), "middle")
+                    cell_css.append(f"vertical-align:{va}")
+                inner = self.paragraphs(sub) if sub is not None else ""
+                cells.append(f'<td{attrs} style="{";".join(cell_css)}">{inner}</td>')
+            rows.append(f"<tr>{''.join(cells)}</tr>")
+        return (f'<table class="tbl" data-table="{number}" style="{";".join(css)}">'
+                f'{"".join(rows)}</table>')
+
+    # 섹션 ----------------------------------------------------------------
+    def section(self, root, sec_pr) -> List[str]:
+        """섹션 하나를 쪽 단위 HTML 목록으로."""
+        page_css = self._page_css(sec_pr)
+        pages: List[List[str]] = [[]]
+        for p in root:
+            if local(p.tag) != "p":
+                continue
+            if p.get("pageBreak") == "1" and pages[-1]:
+                pages.append([])
+            pages[-1].append(self.paragraph(p))
+        if self.notes:
+            pages[-1].append('<div class="notes">' + "".join(self.notes) + "</div>")
+            self.notes = []
+        out = []
+        for body in pages:
+            self.stats["pages"] += 1
+            head = f'<div class="hf head">{self.header_html}</div>' if self.header_html else ""
+            foot = f'<div class="hf foot">{self.footer_html}</div>' if self.footer_html else ""
+            out.append(f'<section class="page" style="{page_css}">{head}{"".join(body)}{foot}'
+                       f'<div class="pno">{self.stats["pages"]}</div></section>')
+        return out
+
+    @staticmethod
+    def _page_css(sec_pr) -> str:
+        page = first_child(sec_pr, "pagePr") if sec_pr is not None else None
+        if page is None:
+            return "width:595pt;min-height:842pt;padding:56pt"
+        w, h = to_int(page.get("width"), 59528), to_int(page.get("height"), 84188)
+        if page.get("landscape") == "NARROWLY" and w < h:
+            w, h = h, w
+        css = [f"width:{pt(w)}", f"min-height:{pt(h)}"]
+        m = first_child(page, "margin")
+        if m is not None:
+            top = to_int(m.get("top")) + to_int(m.get("header"))
+            bottom = to_int(m.get("bottom")) + to_int(m.get("footer"))
+            left = to_int(m.get("left")) + to_int(m.get("gutter"))
+            css.append(f"padding:{pt(top)} {pt(m.get('right'))} {pt(bottom)} {pt(left)}")
+        return ";".join(css)
+
+
+_CSS = """
+*{box-sizing:border-box}
+body{margin:0;background:#e9e9ec;font-family:"Malgun Gothic","Apple SD Gothic Neo","Noto Sans KR",sans-serif;color:#000}
+.bar{position:sticky;top:0;z-index:2;background:#24324a;color:#fff;font-size:13px;padding:8px 14px;line-height:1.5}
+.bar b{font-weight:600}
+.page{position:relative;margin:18px auto;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);font-size:10pt;line-height:1.6}
+.p{margin:0;white-space:pre-wrap;word-break:keep-all;overflow-wrap:break-word}
+.tab{display:inline-block;width:2em}
+.tbl{border-collapse:collapse;display:inline-table;vertical-align:top;table-layout:auto;text-indent:0}
+.tbl td{padding:1.4pt 1.4pt;text-indent:0}
+.tbl .p{white-space:pre-wrap}
+.pic{display:inline-block;max-width:100%;vertical-align:bottom;object-fit:contain}
+.pic.missing{border:1px dashed #999;color:#777;font-size:9pt;text-align:center;padding:4px;min-width:60px;min-height:24px}
+.textbox{display:inline-block;max-width:100%;border:1px dashed #9aa;padding:4pt;vertical-align:top;text-indent:0}
+.eq{font-family:"Cambria Math","Times New Roman",serif;font-style:italic;background:#f4f4f8;padding:0 3px}
+.hf{color:#555;font-size:8.5pt;position:absolute;left:0;right:0;padding:0 10%}
+.hf.head{top:14pt}.hf.foot{bottom:14pt}
+.notes{margin-top:18pt;border-top:1px solid #888;padding-top:6pt;font-size:9pt}
+.note .p{display:inline}
+.noteref{font-size:70%}
+.pno{position:absolute;right:12pt;bottom:6pt;color:#aaa;font-size:8pt}
+@media print{.bar{display:none}body{background:#fff}.page{box-shadow:none;margin:0}}
+"""
+
+
+def render(path: str, images: bool = True) -> tuple:
+    """(html 문자열, 통계 dict)를 돌려준다. 읽기 실패는 HwpxError."""
+    doc = load(path)
+    pkg = Package(path)
+    header = pkg.read_xml("Contents/header.xml") if pkg.has("Contents/header.xml") else None
+    renderer = _Renderer(doc, pkg, _Styles(header), images)
+    pages: List[str] = []
+    for name in pkg.section_names():
+        root = pkg.read_xml(name)
+        sec_pr = first_desc(root, "secPr")
+        pages.extend(renderer.section(root, sec_pr))
+    title = doc.meta.get("title") or os.path.basename(path)
+    st = renderer.stats
+    note = (f"<b>미리보기(근사치)</b> · {esc(os.path.basename(path))} · {st['pages']}쪽 단위 · 표 {st['tables']} · "
+            f"그림 {st['images']}" + (f" (표시 못 한 그림 {st['images_skipped']})" if st["images_skipped"] else "")
+            + " · 자동 쪽 나눔·글꼴·떠 있는 개체 위치는 한컴오피스와 다를 수 있습니다.")
+    page_html = "\n".join(pages)
+    doc_html = (
+        "<!DOCTYPE html>\n<html lang=\"ko\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\">"
+        f"<title>{esc(title)} - 미리보기</title><style>{_CSS}</style></head>"
+        f"<body><div class=\"bar\">{note}</div>\n{page_html}\n</body></html>\n"
+    )
+    st["html_bytes"] = len(doc_html.encode("utf-8"))
+    return doc_html, st

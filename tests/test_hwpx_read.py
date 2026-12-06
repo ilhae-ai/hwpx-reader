@@ -10,6 +10,7 @@ import csv
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -22,6 +23,7 @@ sys.path.insert(0, SCRIPTS)
 
 import hwpx_analyze  # noqa: E402
 import hwpx_core  # noqa: E402
+import hwpx_preview  # noqa: E402
 import hwpx_read  # noqa: E402
 
 NS = ('xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" '
@@ -372,6 +374,58 @@ class Cli(unittest.TestCase):
         code, out = run_cli("tables", fixture("bodojaryo-reference.hwpx"), "--table", "99")
         self.assertEqual(code, 1)
         self.assertIn("1~5", out)
+
+
+class Preview(unittest.TestCase):
+    def test_fixtures_render(self):
+        expected = {"bodojaryo-reference.hwpx": (5, 6), "gyehoek-reference.hwpx": (24, 3),
+                    "problem-answer-reference.hwpx": (12, 0), "research-school-plan-reference.hwpx": (8, 18)}
+        for name, (tables, images) in expected.items():
+            html_text, st = hwpx_preview.render(fixture(name))
+            self.assertEqual(st["tables"], tables, name)
+            self.assertEqual(st["images"] + st["images_skipped"], images, name)
+            self.assertNotIn("<script", html_text.lower(), name)
+            self.assertTrue(html_text.startswith("<!DOCTYPE html>"), name)
+        html_text, _ = hwpx_preview.render(fixture("bodojaryo-reference.hwpx"))
+        self.assertIn("철도의 날", html_text)
+        self.assertIn('rowspan="', html_text)
+        self.assertIn("data:image/", html_text)
+
+    def test_no_images_option(self):
+        html_text, st = hwpx_preview.render(fixture("bodojaryo-reference.hwpx"), images=False)
+        self.assertEqual(st["images"], 0)
+        self.assertNotIn("data:image/", html_text)
+
+    def test_escapes_document_text_and_page_breaks(self):
+        body = (p("", SEC_PR) + p("&lt;script&gt;alert(1)&lt;/script&gt; &amp; \"따옴표\"")
+                + '<hp:p paraPrIDRef="0" pageBreak="1"><hp:run charPrIDRef="0"><hp:t>둘째 쪽</hp:t></hp:run></hp:p>')
+        bad_header = HEADER_XML.replace('textColor="#000000"', 'textColor="red;background:url(x)"').replace(
+            'face="맑은 고딕"', 'face="x&quot;;}body{display:none}"')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "escape.hwpx")
+            make_hwpx(path, [body], header=bad_header)
+            html_text, st = hwpx_preview.render(path)
+        self.assertNotIn("<script>alert", html_text)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_text)
+        self.assertNotIn("url(x)", html_text)
+        self.assertNotIn("body{display", html_text)
+        # style 속성 값 안에는 큰따옴표가 없어야 한다(속성이 중간에 끊기지 않도록)
+        for value in re.findall(r'style="([^"]*)"', html_text):
+            self.assertNotIn("'';", value)
+        self.assertIn("font-family:'x", html_text)
+        self.assertEqual(st["pages"], 2)
+
+    def test_cli_preview_writes_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "sub", "미리보기.html")
+            code, out = run_cli("preview", fixture("problem-answer-reference.hwpx"), "-o", out_path,
+                                "--format", "json")
+            self.assertEqual(code, 0)
+            result = json.loads(out)
+            self.assertTrue(result["ok"])
+            self.assertTrue(os.path.isfile(out_path))
+            code, out = run_cli("preview", fixture("problem-answer-reference.hwpx"), "-o", out_path)
+            self.assertTrue(out.startswith("# 미리보기 저장"))
 
 
 if __name__ == "__main__":
