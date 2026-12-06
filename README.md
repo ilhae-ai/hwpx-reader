@@ -7,13 +7,13 @@ ChatGPT·ChatGPT Work·Claude에 설치해서 쓰는 **한글(HWPX) 문서 읽�
 - 읽기 전용입니다. 문서를 만들거나 편집하지 않습니다.
 - 구형 `.hwp`는 지원하지 않습니다. 한글에서 `.hwpx`로 저장해서 쓰면 됩니다.
 
-**내려받기: [hwpx-reader.zip (최신 버전)](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-reader.zip)** · 설치 방법은 [설치 가이드](docs/설치가이드.md), 질문 예시는 [사용 예시](docs/사용예시.md)를 보세요.
+**내려받기: [hwpx-reader.zip](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-reader.zip) (읽기) · [hwpx-writer.zip](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-writer.zip) (양식 채우기)** · 설치 방법은 [설치 가이드](docs/설치가이드.md), 질문 예시는 [사용 예시](docs/사용예시.md)를 보세요.
 
-## 양식 채우기 스킬 hwpx-writer (시험 단계)
+## 양식 채우기 스킬 hwpx-writer
 
 받은 .hwpx 양식의 빈 표 칸·이름 붙은 칸·누름틀·○○ 자리표시·체크박스를 채워 **새 .hwpx로 저장**하고, 결과를 HTML 미리보기로 보여 줍니다. 원본 서식은 그대로 두고 글자만 바꿉니다.
 
-- 한컴오피스에서 결과 파일을 열어 보는 확인을 마친 뒤 릴리스에 올릴 예정입니다. 지금은 `python3 build.py`로 만든 `dist/hwpx-writer.zip`으로 시험합니다.
+- 읽기 스킬과 따로 설치합니다. 공통 코드가 zip 안에 함께 들어 있어 혼자서도 동작합니다.
 - 빈 문서에서 새 서식을 만들지는 않습니다.
 
 ```bash
