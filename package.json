@@ -9,5 +9,8 @@
   },
   "devDependencies": {
     "cf": "^1.0.0-rc.6"
+  },
+  "engines": {
+    "node": ">=22.18"
   }
 }
