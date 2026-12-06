@@ -208,6 +208,32 @@ class Fill(unittest.TestCase):
         code, text = run_fill("fill", src, "--values", values, "-o", out, "--format", "json")
         self.assertEqual([r.get("error") for r in json.loads(text)["results"]], ["not_found", "bad_value"])
 
+    def test_slots_hides_bullets_and_partial_marks(self):
+        src = os.path.join(self.tmp.name, "글머리.hwpx")
+        make_hwpx(src, [p("□ 추진 배경") + p("동의 여부 □ 예 □ 아니오") + p("성명 ○○○") + p("부서 ○○")])
+        code, text = run_fill("slots", src, "--format", "json")
+        marks = [(m["text"], m["fill"].get("nth")) for m in json.loads(text)["placeholders"]]
+        self.assertEqual(marks, [("□", 2), ("□", 3), ("○○○", None), ("○○", 2)])
+        values = os.path.join(self.tmp.name, "v.json")
+        with open(values, "w", encoding="utf-8") as fh:
+            json.dump([{"find": "○○○", "value": "홍길동"}, {"find": "○○", "nth": 2, "value": "행정과"}], fh)
+        out = os.path.join(self.tmp.name, "o.hwpx")
+        self.assertEqual(run_fill("fill", src, "--values", values, "-o", out)[0], 0)
+        texts = [x.text for x in hwpx_core.load(out).paragraphs if x.text]
+        self.assertEqual(texts[-2:], ["성명 홍길동", "부서 행정과"])
+
+    def test_label_with_superscript(self):
+        header = HEADER_XML.replace("</hh:charProperties>",
+                                    '<hh:charPr id="1" height="1000"><hh:supscript/></hh:charPr></hh:charProperties>')
+        label = ('<hp:tc><hp:subList><hp:p paraPrIDRef="0"><hp:run charPrIDRef="0"><hp:t>면적(m</hp:t></hp:run>'
+                 '<hp:run charPrIDRef="1"><hp:t>2</hp:t></hp:run><hp:run charPrIDRef="0"><hp:t>)</hp:t></hp:run>'
+                 '</hp:p></hp:subList><hp:cellAddr colAddr="0" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="1"/></hp:tc>')
+        src = os.path.join(self.tmp.name, "면적.hwpx")
+        make_hwpx(src, [p("", table(1, 2, "<hp:tr>" + label + cell(0, 1, "") + "</hp:tr>"))], header=header)
+        self.src = src
+        code, rep, out = self.fill([{"label": "면적(m2)", "value": "100"}])
+        self.assertEqual(code, 0, rep)
+
     def test_slots_lists_ready_to_use_targets(self):
         code, text = run_fill("slots", self.src, "--format", "json")
         self.assertEqual(code, 0)

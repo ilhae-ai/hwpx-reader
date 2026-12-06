@@ -39,8 +39,11 @@ MERGE_LEGEND = "(← 왼쪽 칸과 병합됨, ↑ 위 칸과 병합됨)"
 # ---------------------------------------------------------------------------
 
 def csv_safe(value: str) -> str:
-    """엑셀이 수식으로 실행하지 않게, =·+·@·탭으로 시작하거나 숫자가 아닌 -로 시작하는 칸 앞에 '를 붙인다."""
-    if value and (value[0] in "=+@\t\r" or (value[0] == "-" and not re.fullmatch(r"-\d[\d,]*(\.\d+)?", value))):
+    """엑셀이 수식으로 실행하지 않게, =·+·-·@·탭으로 시작하는 칸 앞에 '를 붙인다.
+    숫자(-3.5%, +5)와 '-' 한 글자(해당 없음)는 수식이 아니므로 그대로 둔다."""
+    if re.fullmatch(r"[-+]?\d[\d,]*(\.\d+)?%?|-", value or ""):
+        return value
+    if value and value[0] in "=+-@\t\r":
         return "'" + value
     return value
 

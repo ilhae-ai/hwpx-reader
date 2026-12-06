@@ -232,7 +232,7 @@ class _Renderer:
             elif name not in ("linesegarray",):
                 out.append(self.inline(child))
         body = "".join(out)
-        if floats and not re.sub(r"<[^>]+>|&nbsp;", "", body).strip():
+        if floats and not re.sub(r"<[^>]+>|&nbsp;", "", body).strip() and "<img" not in body and 'class="pic' not in body:
             return "".join(floats)
         if not body.strip():
             body = "&nbsp;"

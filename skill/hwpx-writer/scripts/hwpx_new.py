@@ -62,6 +62,8 @@ BUILTIN = {"보고서": "report.hwpx"}
 PAGE_BREAK = {"쪽나눔", "page_break"}
 _ROLE = re.compile(r"\{\{@([^{}]+)\}\}")
 _KEY = re.compile(r"\{\{([^@{}][^{}]*)\}\}")
+# 문단에 들어 있지만 문서 전체에 한 번만 있어야 하는 설정(구역·단·머리말·꼬리말·쪽 번호 등)
+_STRUCTURAL = {"secPr", "colPr", "header", "footer", "pageNum"}
 _SHAPE_TAGS = {"tbl", "pic", "rect", "ellipse", "line", "container", "polygon", "arc", "curve",
                "connectLine", "textart", "equation", "ole"}
 
@@ -149,7 +151,13 @@ class Template:
                 if len(distinct) > 1:
                     raise HwpxError("bad_template", "한 견본 안에 표시가 여러 개 있습니다("
                                     + ", ".join("{{@" + r + "}}" for r in distinct)
-                                    + "). 표 하나에 견본을 모아 두지 말고, 견본마다 본문의 문단 하나에 따로 두세요.")
+                                    + "). 견본마다 본문의 문단 하나에 따로 두세요. 제목 상자처럼 문서에 한 번만 나오는 곳은 "
+                                    "견본 대신 {{제목}}·{{부제}}처럼 @ 없이 고정 자리로 쓰면 됩니다.")
+                structural = sorted({local(e.tag) for e in p.iter()} & _STRUCTURAL)
+                if structural:
+                    raise HwpxError("bad_template", f"'{{{{@{distinct[0]}}}}}' 견본 문단에 쪽 설정·머리말 같은 문서 설정"
+                                    f"({', '.join(structural)})이 함께 들어 있어 견본으로 쓸 수 없습니다. 보통 문서의 첫 줄입니다. "
+                                    "한글에서 첫 줄은 비워 두거나 고정 내용을 두고, 견본은 그 아래 줄부터 넣으세요.")
                 if self.anchor is None:
                     self.anchor = (sec, list(root).index(p))
                 if roles[0].strip() not in self.samples:

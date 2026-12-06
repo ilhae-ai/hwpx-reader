@@ -88,6 +88,14 @@ def use_utf8_output():
                 pass
 
 
+_SCRIPT_MARK = re.compile(r"[\^_]\(([^()]*)\)")
+
+
+def unscript(text: str) -> str:
+    """위·아래첨자 표시 ^(…)·_(…)를 벗긴 글자(비교·글자 수 셈용)."""
+    return _SCRIPT_MARK.sub(r"\1", text or "")
+
+
 def meaningful_title(title: str) -> str:
     """문서 속성의 제목이 숫자·기호뿐이거나 너무 짧으면(한글이 자동으로 넣은 값) 빈 문자열."""
     t = (title or "").strip()
@@ -540,8 +548,8 @@ class _Parser:
                 # 손상·악성 파일의 터무니없는 주소·병합 값으로 격자가 폭증하지 않게 범위를 제한한다
                 row = min(max(0, row), MAX_TABLE_ROWS - 1)
                 col = min(max(0, col), MAX_TABLE_COLS - 1)
-                rowspan = min(rowspan, max(t.rows - row, 1) if t.rows else 1, MAX_TABLE_ROWS - row)
-                colspan = min(colspan, max(t.cols - col, 1) if t.cols else 1, MAX_TABLE_COLS - col)
+                rowspan = min(rowspan, max(t.rows - row, 1) if t.rows else rowspan, MAX_TABLE_ROWS - row)
+                colspan = min(colspan, max(t.cols - col, 1) if t.cols else colspan, MAX_TABLE_COLS - col)
                 col_guess = col + colspan
                 sub = first_child(tc, "subList")
                 cell_where = f"표 {number} ({row + 1},{col + 1})"
@@ -700,5 +708,4 @@ def char_usage(doc: Document) -> Counter:
 
 def text_char_count(doc: Document) -> int:
     marker = re.compile(r"\[(표|그림|글상자|각주|미주) [^\]]*\]|\[그림\]|\[수식: [^\]]*\]")
-    script = re.compile(r"[\^_]\(([^()]*)\)")   # 위·아래첨자 표시 ^(…)는 글자 수에서 뺀다
-    return sum(len(re.sub(r"\s", "", script.sub(r"\1", marker.sub("", p.text)))) for p in doc.paragraphs)
+    return sum(len(re.sub(r"\s", "", unscript(marker.sub("", p.text)))) for p in doc.paragraphs)

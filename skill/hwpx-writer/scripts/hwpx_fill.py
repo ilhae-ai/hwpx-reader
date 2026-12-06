@@ -39,7 +39,7 @@ if not os.path.exists(os.path.join(_HERE, "hwpx_core.py")):  # 저장소에서 �
 
 from hwpx_core import (  # noqa: E402
     MAX_FILE_BYTES, Document, HwpxError, Package, _parse_xml, children, first_child, load, local, to_int,
-    use_utf8_output,
+    unscript, use_utf8_output,
 )
 import hwpx_analyze  # noqa: E402
 
@@ -48,7 +48,7 @@ _OBJECTS = {"tbl", "pic", "equation", "rect", "ellipse", "polygon", "arc", "curv
 
 
 def norm(text: str) -> str:
-    return re.sub(r"[\s:：]", "", hwpx_analyze.strip_markers(text or ""))
+    return re.sub(r"[\s:：]", "", unscript(hwpx_analyze.strip_markers(text or "")))
 
 
 def emit(text: str):
@@ -540,6 +540,14 @@ def collect_slots(doc: Document, max_items: int, editor: "Optional[Editor]" = No
         for k, (p, i) in enumerate(places, start=1):
             if len(marks) >= max_items:
                 break
+            # 순번(k)은 모든 일치로 매기되(바꿀 때와 같게), 자리표시가 아닌 것은 보여 주지 않는다:
+            # 줄 맨 앞 □(글머리 기호), ○○○ 안쪽의 ○○처럼 같은 기호가 이어진 더 긴 표시의 일부
+            whole = paragraph_text(p)
+            if kind == "체크박스" and not whole[:i].split("\n")[-1].strip():
+                continue
+            sym = set(mark)
+            if len(sym) == 1 and ((i > 0 and whole[i - 1] in sym) or whole[i + len(mark):i + len(mark) + 1] in sym):
+                continue
             fill = {"find": mark, "value": ""}
             if len(places) > 1:
                 fill["nth"] = k

@@ -234,6 +234,13 @@ class Synthetic(unittest.TestCase):
         html_text, _ = hwpx_preview.render(path)
         self.assertIn("vertical-align:super", html_text)
 
+    def test_spans_kept_without_row_count(self):
+        path = os.path.join(self.tmp.name, "nocount.hwpx")
+        tbl = ('<hp:tbl><hp:tr>' + cell(0, 0, "a", rowspan=2) + cell(0, 1, "b") + '</hp:tr><hp:tr>'
+               + cell(1, 1, "c") + '</hp:tr></hp:tbl>')
+        make_hwpx(path, [p("", tbl)])
+        self.assertEqual(hwpx_core.load(path).tables[0].merge_map()[1][0], "up")
+
     def test_meaningless_title_is_hidden(self):
         self.assertEqual(hwpx_core.meaningful_title("2025"), "")
         self.assertEqual(hwpx_core.meaningful_title("3"), "")
@@ -428,6 +435,8 @@ class Cli(unittest.TestCase):
         self.assertEqual(hwpx_read.csv_safe("+1+1"), "'+1+1")
         self.assertEqual(hwpx_read.csv_safe("- 하위 항목"), "'- 하위 항목")
         self.assertEqual(hwpx_read.csv_safe("-1,200"), "-1,200")
+        for keep in ("-", "-3.5%", "+5"):
+            self.assertEqual(hwpx_read.csv_safe(keep), keep)
         self.assertEqual(hwpx_read.csv_safe("홍길동"), "홍길동")
 
     def test_bad_sections_is_usage_error(self):
