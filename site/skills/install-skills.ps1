@@ -35,9 +35,11 @@ if (-not $Target) {
   elseif ($hasClaude) { $Target = 'claude' }
   elseif ($hasCodex) { $Target = 'codex' }
   else {
-    Write-Host 'Claude Code(.claude)도 Codex(.codex)도 찾지 못했어요.'
-    $a = Read-Host '어디에 설치할까요? 1) Claude Code  2) Codex  3) 둘 다  (그 밖: 취소)'
-    switch ($a) { '1' { $Target = 'claude' } '2' { $Target = 'codex' } '3' { $Target = 'both' } default { $Target = 'none' } }
+    # 둘 다 없으면 묻지 않고 끝낸다 (웹·앱 채팅만 쓰는 사람에게 필요 없는 설치를 하지 않게)
+    Write-Host '이 컴퓨터에서 Claude Code·Codex 를 찾지 못해 설치하지 않았어요.'
+    Write-Host '  이 명령은 Claude Code·Codex 전용이에요. 웹·앱 채팅에서는 아래처럼 zip 을 올려 쓰세요.'
+    Write-Host '  나중에 Claude Code·Codex 를 설치했다면 이 명령을 다시 실행하세요.'
+    $Target = 'none'
   }
 }
 $Dests = switch ($Target) {
@@ -88,7 +90,9 @@ try {
     }
   }
 
-  # 4. Python 확인 (hwpx-reader·hwpx-writer 가 씀, 3.7 이상)
+  # 4. Python 확인 — 스킬을 설치했을 때만 (웹·앱 채팅은 Python 이 필요 없음)
+  if ($Dests.Count -gt 0) {
+  # (hwpx-reader·hwpx-writer 가 씀, 3.7 이상)
   Write-Host ''
   function Find-Python {
     # Microsoft Store 를 여는 가짜 python.exe 는 실행이 실패하므로 걸러진다
@@ -131,6 +135,7 @@ try {
       Write-Host '  직접 설치: https://www.python.org/downloads/ 에서 받아 설치할 때'
       Write-Host '  첫 화면 아래 "Add python.exe to PATH" 를 꼭 체크하세요. 설치 뒤 Claude Code·Codex 를 새로 여세요.'
     }
+  }
   }
 
   # 5. 안내

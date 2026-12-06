@@ -47,9 +47,11 @@ if [ -z "$TARGET" ]; then
   elif [ $has_claude = 1 ]; then TARGET=claude
   elif [ $has_codex = 1 ]; then TARGET=codex
   else
-    say "Claude Code(~/.claude)도 Codex(~/.codex)도 찾지 못했어요."
-    ask "어디에 설치할까요? 1) Claude Code  2) Codex  3) 둘 다  (그 밖: 취소) > "
-    case "$REPLY" in 1) TARGET=claude ;; 2) TARGET=codex ;; 3) TARGET=both ;; *) TARGET=none ;; esac
+    # 둘 다 없으면 묻지 않고 끝낸다 (웹·앱 채팅만 쓰는 사람에게 필요 없는 설치를 하지 않게)
+    say "이 컴퓨터에서 Claude Code·Codex 를 찾지 못해 설치하지 않았어요."
+    say "  이 명령은 Claude Code·Codex 전용이에요. 웹·앱 채팅에서는 아래처럼 zip 을 올려 쓰세요."
+    say "  나중에 Claude Code·Codex 를 설치했다면 이 명령을 다시 실행하세요."
+    TARGET=none
   fi
 fi
 
@@ -100,7 +102,9 @@ if [ -n "$DESTS" ]; then
   done
 fi
 
-# 4. Python 확인 (hwpx-reader·hwpx-writer 가 씀, 3.7 이상)
+# 4. Python 확인 — 스킬을 설치했을 때만 (웹·앱 채팅은 Python 이 필요 없음)
+if [ -n "$DESTS" ]; then
+# (hwpx-reader·hwpx-writer 가 씀, 3.7 이상)
 say ""
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)' 2>/dev/null; then
   say "Python: $(python3 --version 2>&1) — hwpx 스킬을 쓸 수 있어요."
@@ -127,6 +131,7 @@ else
   else
     say "  설치 예: sudo apt install python3  또는  sudo dnf install python3"
   fi
+fi
 fi
 
 # 5. 안내
