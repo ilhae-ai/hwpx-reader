@@ -221,6 +221,24 @@ class Synthetic(unittest.TestCase):
         self.assertNotIn("TIME_NO_ZERO", rules("축척 1:25,000 지도, 교사 비율 1:15"))
         self.assertIn("TIME_NO_ZERO", rules("회의는 9:30에 시작"))
 
+    def test_superscript_is_marked(self):
+        header = HEADER_XML.replace("</hh:charProperties>",
+                                    '<hh:charPr id="9" height="1000"><hh:supscript/></hh:charPr></hh:charProperties>')
+        if header == HEADER_XML:
+            self.skipTest("시험용 header에 charProperties가 없음")
+        path = os.path.join(self.tmp.name, "sup.hwpx")
+        body = ('<hp:p paraPrIDRef="0"><hp:run charPrIDRef="9"><hp:t>’24</hp:t></hp:run>'
+                '<hp:run charPrIDRef="0"><hp:t>18개소</hp:t></hp:run></hp:p>')
+        make_hwpx(path, [body], header=header)
+        self.assertEqual(hwpx_core.load(path).paragraphs[0].text, "^(’24)18개소")
+        html_text, _ = hwpx_preview.render(path)
+        self.assertIn("vertical-align:super", html_text)
+
+    def test_meaningless_title_is_hidden(self):
+        self.assertEqual(hwpx_core.meaningful_title("2025"), "")
+        self.assertEqual(hwpx_core.meaningful_title("3"), "")
+        self.assertEqual(hwpx_core.meaningful_title("업무계획"), "업무계획")
+
     def test_section_numeric_fallback(self):
         path = os.path.join(self.tmp.name, "nospine.hwpx")
         bodies = [p(f"S{i}") for i in range(12)]

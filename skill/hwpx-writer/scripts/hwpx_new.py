@@ -318,12 +318,29 @@ class Builder:
             text = b.get("text", "")
             if not isinstance(text, str):
                 raise FillError("bad_value", f"'{style}' 블록의 text는 문자열이어야 합니다.")
+            text = self._drop_repeated_bullet(style, text)
             replace_in(clone, self.tpl.markers[style], text)
         if not self.tpl.is_table(style) and b.get("fit", True):
             self._fit_boxes(clone)
         drop_linesegs(clone)
         self._renumber(clone)
         return clone
+
+    def _drop_repeated_bullet(self, style: str, text: str) -> str:
+        """견본에 이미 있는 글머리 기호(□, ㅇ, - 등)를 text 앞에 또 쓰면 한 번만 남긴다("□ □ 항목" 방지)."""
+        prefix = subtree_text(self.tpl.samples[style]).split(self.tpl.markers[style])[0].strip()
+        m = _BULLET.match(prefix) if prefix else None
+        if not m or m.group(0).strip() != prefix:
+            return text
+        body = text.lstrip()
+        rest = body[len(prefix):]
+        symbol_only = prefix in "□■○●◦◇◆▪▫￭※⇒→•·"   # 기호 바로 뒤에 글자가 붙어도 중복으로 본다
+        if body.startswith(prefix) and (not rest or rest[0].isspace() or symbol_only):
+            note = f"'{style}' 블록 글 앞의 '{prefix}'는 견본에 이미 있어 뺐습니다."
+            if note not in self.tpl.warnings:
+                self.tpl.warnings.append(note)
+            return rest.lstrip()
+        return text
 
     # 상자 안 글자 맞추기 ------------------------------------------------
     def _lines(self, p: ET.Element) -> List[float]:
@@ -536,6 +553,7 @@ def make(template: str, content: dict, out: str, preview: Optional[str] = None) 
         raise FillError("bad_content", "fields는 {\"이름\": \"값\"} 형태의 객체여야 합니다.")
     builder = Builder(tpl)
     made: List[ET.Element] = []
+    data_tables = 0
     errors = []
     pending_break = False
     plain: List[str] = []
@@ -555,6 +573,8 @@ def make(template: str, content: dict, out: str, preview: Optional[str] = None) 
             el.set("pageBreak", "1")
             pending_break = False
         made.append(el)
+        if builder.tpl.is_table(str(b.get("style", "")).strip()):
+            data_tables += 1
         plain.append(_plain_text(b))
     if errors:
         return {"ok": False, "saved": None, "errors": errors}
@@ -598,7 +618,12 @@ def make(template: str, content: dict, out: str, preview: Optional[str] = None) 
     leftover = sorted(set(re.findall(r"\{\{[^{}]+\}\}", "\n".join(p.text for p in new_doc.paragraphs))))
     if pending_break:
         tpl.warnings.append("마지막 '쪽나눔' 뒤에 내용이 없어 쪽나눔을 넣지 않았습니다.")
-    report = {"ok": True, "saved": os.path.abspath(out), "blocks": len(made), "tables": len(new_doc.tables),
+    unused = sorted(k for k in fields if k not in tpl.fields)
+    if unused:
+        tpl.warnings.append(f"템플릿에 없는 고정 자리라 쓰지 않은 fields: {', '.join(unused)}"
+                            + (f" (이 템플릿의 고정 자리: {', '.join(tpl.fields)})" if tpl.fields else " (이 템플릿에는 고정 자리가 없음)"))
+    report = {"ok": True, "saved": os.path.abspath(out), "blocks": len(made), "data_tables": data_tables,
+              "tables": len(new_doc.tables),
               "warnings": tpl.warnings,
               "missing_fields": missing_fields, "leftover_markers": leftover}
     if preview:
@@ -676,7 +701,7 @@ def cmd_new(args) -> int:
             out.extend(f"- 블록 {e['index']}: [{e['error']}] {e['message']}" for e in report["errors"])
         else:
             out = ["# 새 문서 만들기 결과", "", f"- 저장: {report['saved']}",
-                   f"- 블록 {report['blocks']}개, 표 {report['tables']}개"]
+                   f"- 내용 블록 {report['blocks']}개(쪽나눔 제외), 그중 데이터 표 {report['data_tables']}개"]
             if report["missing_fields"]:
                 out.append(f"- 값을 주지 않아 비운 고정 자리: {', '.join(report['missing_fields'])}")
             if report["leftover_markers"]:

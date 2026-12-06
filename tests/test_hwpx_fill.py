@@ -188,6 +188,26 @@ class Fill(unittest.TestCase):
         t = para.find(".//{%s}t" % hp)
         self.assertEqual((t.text, t[0].tail), ("성명", "김철수 님"))
 
+    def test_nth_picks_one_of_repeated_placeholders(self):
+        body = p("1반 (    )번 이름 (    )") + p("2반 (    )번")
+        src = os.path.join(self.tmp.name, "반복.hwpx")
+        make_hwpx(src, [body])
+        code, text = run_fill("slots", src, "--format", "json")
+        marks = [m for m in json.loads(text)["placeholders"] if m["text"] == "(    )"]
+        self.assertEqual([m["fill"].get("nth") for m in marks], [1, 2, 3])
+        values = os.path.join(self.tmp.name, "v.json")
+        with open(values, "w", encoding="utf-8") as fh:
+            json.dump([{"find": "(    )", "nth": 2, "value": "홍길동"}, {"find": "(    )", "nth": 3, "value": "7"}], fh)
+        out = os.path.join(self.tmp.name, "o.hwpx")
+        code, _ = run_fill("fill", src, "--values", values, "-o", out)
+        self.assertEqual(code, 0)
+        texts = [x.text for x in hwpx_core.load(out).paragraphs if x.text]
+        self.assertEqual(texts, ["1반 (    )번 이름 홍길동", "2반 7번"])
+        with open(values, "w", encoding="utf-8") as fh:
+            json.dump([{"find": "(    )", "nth": 9, "value": "x"}, {"find": "(    )", "nth": 1, "all": True, "value": "x"}], fh)
+        code, text = run_fill("fill", src, "--values", values, "-o", out, "--format", "json")
+        self.assertEqual([r.get("error") for r in json.loads(text)["results"]], ["not_found", "bad_value"])
+
     def test_slots_lists_ready_to_use_targets(self):
         code, text = run_fill("slots", self.src, "--format", "json")
         self.assertEqual(code, 0)

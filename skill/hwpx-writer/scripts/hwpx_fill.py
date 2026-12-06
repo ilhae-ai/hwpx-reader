@@ -102,29 +102,49 @@ def _line_breaks(holder: ET.Element, attr: str, t: ET.Element):
         t.insert(index, br)
 
 
-def replace_in_paragraph(p: ET.Element, find: str, value: str, every: bool) -> int:
+def paragraph_text(p: ET.Element) -> str:
+    return "".join(getattr(h, a) or "" for h, a, _ in _pieces(p))
+
+
+def find_hits(p: ET.Element, find: str) -> List[int]:
+    """문단 글자에서 find가 나오는 위치(겹치지 않게). 줄바꿈·탭 같은 요소를 사이에 둔 일치는 뺀다
+    (글자만 바꾸면 요소가 엉뚱한 자리에 남는다)."""
     pieces = _pieces(p)
     texts = [getattr(h, a) or "" for h, a, _ in pieces]
     joined = "".join(texts)
-    if find not in joined:
+    if not find or find not in joined:
+        return []
+    walls, pos = [], 0
+    for (_, attr, _), tx in zip(pieces, texts):
+        if attr == "tail":
+            walls.append(pos)
+        pos += len(tx)
+    hits = []
+    i = joined.find(find)
+    while i >= 0:
+        if any(i < w < i + len(find) for w in walls):
+            i = joined.find(find, i + 1)
+            continue
+        hits.append(i)
+        i = joined.find(find, i + len(find))
+    return hits
+
+
+def replace_in_paragraph(p: ET.Element, find: str, value: str, every: bool, only: Optional[int] = None) -> int:
+    """문단에서 find를 value로 바꾼다. every면 모두, 아니면 첫 번째만, only가 있으면 그 순번(0부터)만."""
+    hits = find_hits(p, find)
+    if only is not None:
+        hits = hits[only:only + 1]
+    elif not every:
+        hits = hits[:1]
+    if not hits:
         return 0
+    pieces = _pieces(p)
+    texts = [getattr(h, a) or "" for h, a, _ in pieces]
     starts, pos = [], 0
     for tx in texts:
         starts.append(pos)
         pos += len(tx)
-    # 줄바꿈·탭 같은 요소 앞뒤에 걸친 일치는 건너뛴다(글자만 바꾸면 요소가 엉뚱한 자리에 남는다)
-    walls = [starts[k] for k, (_, attr, _) in enumerate(pieces) if attr == "tail"]
-    hits = []
-    i = joined.find(find)
-    while i >= 0:
-        if not any(i < w < i + len(find) for w in walls):
-            hits.append(i)
-            if not every:
-                break
-        i = joined.find(find, i + 1)
-    if not hits:
-        return 0
-    hits = [h for k, h in enumerate(hits) if k == 0 or h >= hits[k - 1] + len(find)]
     touched = []
     for hit in reversed(hits):          # 뒤에서부터 바꿔야 앞쪽 위치가 유지된다
         end = hit + len(find)
@@ -316,19 +336,33 @@ class Editor:
         return before
 
     # 글자 바꾸기 ----------------------------------------------------------
-    def replace(self, find: str, value: str, every: bool) -> int:
-        """문단 안의 글자를 서식 조각(run)에 걸쳐서도 찾아 바꾼다. 바뀐 글자는 첫 조각의 서식을 따른다."""
-        count = 0
+    def paragraphs(self):
         for sec in self.names:
             for p in self.roots[sec].iter():
-                if local(p.tag) != "p":
-                    continue
-                n = replace_in_paragraph(p, find, value, every)
-                if n:
-                    count += n
+                if local(p.tag) == "p":
+                    yield p
+
+    def replace(self, find: str, value: str, every: bool, nth: Optional[int] = None) -> int:
+        """문단 안의 글자를 서식 조각(run)에 걸쳐서도 찾아 바꾼다. 바뀐 글자는 첫 조각의 서식을 따른다.
+        nth(1부터)를 주면 문서 전체에서 그 번째 것만 바꾼다."""
+        count = 0
+        if nth is not None:
+            seen = 0
+            for p in self.paragraphs():
+                n = len(find_hits(p, find))
+                if seen + n >= nth:
+                    replace_in_paragraph(p, find, value, False, only=nth - seen - 1)
                     self.touch(p)
-                    if not every:
-                        return count
+                    return 1
+                seen += n
+            return 0
+        for p in self.paragraphs():
+            n = replace_in_paragraph(p, find, value, every)
+            if n:
+                count += n
+                self.touch(p)
+                if not every:
+                    return count
         return count
 
     # 저장 ------------------------------------------------------------------
@@ -427,10 +461,18 @@ def apply_one(ed: Editor, doc: Document, item: dict) -> dict:
         find = item["find"]
         if not isinstance(find, str) or not find:
             raise FillError("bad_target", "find는 비어 있지 않은 문자열이어야 합니다.")
-        n = ed.replace(find, value, item.get("all", False))
+        nth = item.get("nth")
+        if nth is not None and (isinstance(nth, bool) or not isinstance(nth, int) or nth < 1):
+            raise FillError("bad_value", "nth는 1 이상의 숫자여야 합니다(같은 글자 중 몇 번째인지).")
+        if nth is not None and item.get("all"):
+            raise FillError("bad_value", "nth와 all은 함께 쓸 수 없습니다.")
+        n = ed.replace(find, value, item.get("all", False), nth)
+        if not n and nth is not None:
+            raise FillError("not_found", f"'{find}'의 {nth}번째 자리가 없습니다. slots 목록의 nth를 확인하세요.")
         if not n:
             raise FillError("not_found", f"'{find}'을(를) 찾지 못했습니다(줄바꿈·탭을 사이에 둔 글자와 표 칸 경계를 넘는 글자는 찾지 않음).")
-        return {"where": f"본문 글자 '{find}'", "before": find, "count": n}
+        where = f"본문 글자 '{find}'" + (f" ({nth}번째)" if nth else "")
+        return {"where": where, "before": find, "count": n}
     if "name" in item:
         name = item["name"]
         cells = [(t.number, c["row"] + 1, c["col"] + 1) for t in doc.tables for c in t.cells if c["name"] == name]
@@ -464,7 +506,7 @@ def apply_one(ed: Editor, doc: Document, item: dict) -> dict:
 # 명령
 # ---------------------------------------------------------------------------
 
-def collect_slots(doc: Document, max_items: int) -> dict:
+def collect_slots(doc: Document, max_items: int, editor: "Optional[Editor]" = None) -> dict:
     st = hwpx_analyze.structure(doc, max_items=max_items)
     multi = len(doc.sections) > 1
     cells = [{"label": c["label"], "fill": {"cell": f"표 {c['table']} ({c['row']},{c['col']})", "value": ""}}
@@ -473,21 +515,37 @@ def collect_slots(doc: Document, max_items: int) -> dict:
              for c in st["named_cells"]]
     fields = [{"name": f["name"], "where": hwpx_analyze.where_label(f["section"], f["where"], multi),
                "fill": {"name": f["name"], "value": ""}} for f in st["click_here_fields"] if f.get("name")]
-    marks, seen = [], set()
+    # 자리표시 종류·글자는 읽기 결과에서 찾고, 위치 순번(nth)은 실제로 바꿀 때와 같은 방식(Editor)으로 센다
+    found = []
     for p in doc.paragraphs:
         text = hwpx_analyze.strip_markers(p.text)
         for kind, rx in hwpx_analyze._PLACEHOLDERS:
             for m in rx.finditer(text):
                 if kind == "체크박스" and not text[:m.start()].split("\n")[-1].strip():
                     continue
-                key = (kind, m.group(0))
-                if key in seen or len(marks) >= max_items:
-                    continue
-                seen.add(key)
-                marks.append({"kind": kind, "text": m.group(0),
-                              "where": hwpx_analyze.where_label(p.section, p.where, multi),
-                              "context": hwpx_analyze.snippet(text, m.start(), m.end()),
-                              "fill": {"find": m.group(0), "value": ""}})
+                if (kind, m.group(0)) not in found:
+                    found.append((kind, m.group(0)))
+    marks = []
+    ed = editor or Editor(doc.path, doc)
+    paras = list(ed.paragraphs())
+    table_no = {id(t): k for k, t in enumerate(ed.tables, start=1)} if ed.tables_match else {}
+
+    def where(p) -> str:
+        node = ed.parents.get(p)
+        while node is not None and local(node.tag) != "tbl":
+            node = ed.parents.get(node)
+        return f"표 {table_no[id(node)]}" if node is not None and id(node) in table_no else "본문"
+    for kind, mark in found:
+        places = [(p, i) for p in paras for i in find_hits(p, mark)]
+        for k, (p, i) in enumerate(places, start=1):
+            if len(marks) >= max_items:
+                break
+            fill = {"find": mark, "value": ""}
+            if len(places) > 1:
+                fill["nth"] = k
+            marks.append({"kind": kind, "text": mark, "nth": k if len(places) > 1 else None, "total": len(places),
+                          "where": where(p),
+                          "context": hwpx_analyze.snippet(paragraph_text(p), i, i + len(mark)), "fill": fill})
     return {"empty_cells": cells, "named_cells": named, "click_fields": fields, "placeholders": marks,
             "label_values": st["label_value_pairs"][:max_items]}
 
@@ -512,11 +570,16 @@ def cmd_slots(args) -> int:
     block("누름틀", slots["click_fields"],
           lambda r: f"- {r['name']} ({r['where']}) → `{json.dumps(r['fill'], ensure_ascii=False)}`")
     block("본문 자리표시·체크박스", slots["placeholders"],
-          lambda r: f"- {r['kind']} `{r['text']}` ({r['where']}): {r['context']}")
+          lambda r: (f"- {r['kind']} `{r['text']}`" + (f" {r['nth']}/{r['total']}번째" if r["nth"] else "")
+                     + f" ({r['where']}): {r['context']} → `{json.dumps(r['fill'], ensure_ascii=False)}`"))
     if slots["label_values"]:
         out.append("## 이미 채워진 항목(참고)")
         out.extend(f"- 표 {r['table']} {r['label']}: {r['value']}" for r in slots["label_values"][:30])
         out.append("")
+    if any(r["nth"] for r in slots["placeholders"]):
+        out.append("같은 글자가 여러 곳에 있으면 `nth`로 몇 번째인지 지정한다. 모두 같은 값이면 nth 대신 `\"all\": true`.")
+    if len(slots["placeholders"]) >= args.max_items:
+        out.append(f"자리표시가 많아 {args.max_items}개까지만 보였습니다. --max-items로 늘릴 수 있습니다.")
     out.append("값 JSON 예: `[{\"label\": \"성명\", \"value\": \"홍길동\"}, {\"find\": \"○○○\", \"value\": \"…\"}]`")
     emit("\n".join(out))
     return 0
@@ -546,12 +609,18 @@ def cmd_fill(args) -> int:
     doc = load(args.file)
     ed = Editor(args.file, doc)
     results = []
-    for i, item in enumerate(items, start=1):
+    # nth(같은 글자 중 몇 번째)는 원래 문서 기준이다. 앞 자리를 먼저 바꾸면 뒤 순번이 밀리므로,
+    # nth 항목을 다른 항목보다 먼저, 뒤 순번부터 처리한다. 결과는 원래 순서로 보여 준다.
+    def order(pair):
+        nth = pair[1].get("nth")
+        return (0, -nth) if isinstance(nth, int) and not isinstance(nth, bool) and "find" in pair[1] else (1, 0)
+    for i, item in sorted(enumerate(items, start=1), key=order):
         try:
             r = apply_one(ed, doc, item)
             results.append({"index": i, "ok": True, "value": item.get("value"), **r})
         except FillError as exc:
             results.append({"index": i, "ok": False, "error": exc.code, "message": exc.message, "item": item})
+    results.sort(key=lambda r: r["index"])
     failed = [r for r in results if not r["ok"]]
     saved = None
     check = {}

@@ -88,6 +88,14 @@ def use_utf8_output():
                 pass
 
 
+def meaningful_title(title: str) -> str:
+    """문서 속성의 제목이 숫자·기호뿐이거나 너무 짧으면(한글이 자동으로 넣은 값) 빈 문자열."""
+    t = (title or "").strip()
+    if len(t) < 2 or re.fullmatch(r"[\d\s.\-_/()]+", t):
+        return ""
+    return t
+
+
 def hwpunit_to_mm(value) -> float:
     return round(to_int(value) / HWPUNIT_PER_MM, 1)
 
@@ -396,12 +404,17 @@ class _Parser:
             name = local(child.tag)
             if name == "run":
                 cp = child.get("charPrIDRef", "")
-                before = sum(len(x) for x in parts)
+                first = len(parts)
                 for el in child:
                     self.inline(el, parts, para)
-                n = sum(len(x) for x in parts) - before
-                if n:
-                    para.runs.append((cp, n))
+                added = "".join(parts[first:])
+                if added:
+                    para.runs.append((cp, len(added)))
+                    script = self.doc.char_props.get(cp, {}).get("script")
+                    if script and added.strip():
+                        # 위·아래첨자를 뒷글자와 구분한다. 예: 위첨자 ’24 + 18개소 → ^(’24)18개소 ("2418개소"로 읽히지 않게)
+                        del parts[first:]
+                        parts.append(("^(" if script == "super" else "_(") + added + ")")
             elif name in ("linesegarray",):
                 continue
             else:
@@ -596,6 +609,8 @@ def _parse_header(doc: Document, root):
                 "bold": first_child(el, "bold") is not None,
                 "italic": first_child(el, "italic") is not None,
                 "underline": underline is not None and underline.get("type", "NONE") != "NONE",
+                "script": ("super" if first_child(el, "supscript") is not None
+                           else "sub" if first_child(el, "subscript") is not None else ""),
             }
         elif name == "paraPr":
             align = first_child(el, "align")
@@ -685,4 +700,5 @@ def char_usage(doc: Document) -> Counter:
 
 def text_char_count(doc: Document) -> int:
     marker = re.compile(r"\[(표|그림|글상자|각주|미주) [^\]]*\]|\[그림\]|\[수식: [^\]]*\]")
-    return sum(len(re.sub(r"\s", "", marker.sub("", p.text))) for p in doc.paragraphs)
+    script = re.compile(r"[\^_]\(([^()]*)\)")   # 위·아래첨자 표시 ^(…)는 글자 수에서 뺀다
+    return sum(len(re.sub(r"\s", "", script.sub(r"\1", marker.sub("", p.text)))) for p in doc.paragraphs)

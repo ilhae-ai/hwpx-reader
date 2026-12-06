@@ -17,7 +17,7 @@ import re
 from typing import Dict, List, Optional
 
 from hwpx_core import (
-    Document, HwpxError, Package, children, first_child, first_desc, load, local, to_int,
+    Document, HwpxError, Package, children, first_child, first_desc, load, local, meaningful_title, to_int,
 )
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024          # 그림 하나
@@ -119,6 +119,10 @@ class _Styles:
             deco.append("line-through")
         if deco:
             css.append("text-decoration:" + " ".join(deco))
+        if first_child(el, "supscript") is not None:
+            css.append("vertical-align:super;font-size:" + f"{size * 0.7:.1f}pt")
+        elif first_child(el, "subscript") is not None:
+            css.append("vertical-align:sub;font-size:" + f"{size * 0.7:.1f}pt")
         sp = first_child(el, "spacing")
         gap = to_int(sp.get("hangul")) if sp is not None else 0
         if gap:
@@ -183,6 +187,12 @@ class _Styles:
         return ";".join(css)
 
 
+def _column_anchored(tbl) -> bool:
+    """글자처럼 취급하지 않고 단·쪽·종이 기준으로 놓이는 표인지(문단 기준(PARA)이 아닌 것)."""
+    pos = first_child(tbl, "pos")
+    return pos is not None and pos.get("treatAsChar") != "1" and pos.get("horzRelTo", "COLUMN") != "PARA"
+
+
 class _Renderer:
     def __init__(self, doc: Document, pkg: Package, styles: _Styles, images: bool):
         self.doc = doc
@@ -203,24 +213,33 @@ class _Renderer:
     def paragraph(self, p) -> str:
         para = self.st.para.get(p.get("paraPrIDRef", ""), {"css": ""})
         out: List[str] = []
+        floats: List[str] = []   # 문단이 아닌 단(본문 폭) 기준으로 놓이는 표: 문단 들여쓰기를 받지 않게 문단 밖에 그린다
         size = None
         for child in p:
             name = local(child.tag)
             if name == "run":
                 cp = child.get("charPrIDRef", "")
                 size = size or self.st.char_size.get(cp)
-                inner = "".join(self.inline(el) for el in child)
+                parts = []
+                for el in child:
+                    if local(el.tag) == "tbl" and _column_anchored(el):
+                        floats.append(self.table(el))
+                    else:
+                        parts.append(self.inline(el))
+                inner = "".join(parts)
                 if inner:
                     out.append(f'<span style="{self.st.char.get(cp, "")}">{inner}</span>')
             elif name not in ("linesegarray",):
                 out.append(self.inline(child))
         body = "".join(out)
+        if floats and not re.sub(r"<[^>]+>|&nbsp;", "", body).strip():
+            return "".join(floats)
         if not body.strip():
             body = "&nbsp;"
         style = para["css"]
         if size:
             style = f"font-size:{size:.1f}pt;{style}"
-        return f'<div class="p" style="{style}">{body}</div>'
+        return "".join(floats) + f'<div class="p" style="{style}">{body}</div>'
 
     def inline(self, el) -> str:
         name = local(el.tag)
@@ -327,7 +346,7 @@ class _Renderer:
         return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
     # 표 ------------------------------------------------------------------
-    def table(self, tbl) -> str:
+    def table(self, tbl) -> str:  # noqa: C901
         self.stats["tables"] += 1
         number = self.stats["tables"]
         sz = first_child(tbl, "sz")
@@ -342,6 +361,8 @@ class _Renderer:
                 css.append("margin-left:auto;margin-right:auto")
             elif pos is not None and pos.get("horzAlign") == "RIGHT":
                 css.append("margin-left:auto")
+            elif pos is not None and to_int(pos.get("horzOffset")) > 0:
+                css.append(f"margin-left:{pt(pos.get('horzOffset'))}")
         rows = []
         for tr in children(tbl, "tr"):
             cells = []
@@ -449,7 +470,7 @@ def render(path: str, images: bool = True) -> tuple:
         root = pkg.read_xml(name)
         sec_pr = first_desc(root, "secPr")
         pages.extend(renderer.section(root, sec_pr))
-    title = doc.meta.get("title") or os.path.basename(path)
+    title = meaningful_title(doc.meta.get("title", "")) or os.path.basename(path)
     st = renderer.stats
     note = (f"<b>미리보기(근사치)</b> · {esc(os.path.basename(path))} · {st['pages']}쪽 단위 · 표 {st['tables']} · "
             f"그림 {st['images']}" + (f" (표시 못 한 그림 {st['images_skipped']})" if st["images_skipped"] else "")

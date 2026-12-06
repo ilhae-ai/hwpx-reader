@@ -25,7 +25,9 @@ from typing import List, Optional, Set
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from hwpx_core import Document, HwpxError, Table, load, text_char_count, use_utf8_output  # noqa: E402
+from hwpx_core import (  # noqa: E402
+    Document, HwpxError, Table, load, meaningful_title, text_char_count, use_utf8_output,
+)
 import hwpx_analyze  # noqa: E402
 import hwpx_preview  # noqa: E402
 
@@ -182,8 +184,8 @@ def cmd_info(doc: Document, args) -> int:
         return 0
     c = data["counts"]
     out = [f"# 문서 개요 — {data['file']}", ""]
-    if data["meta"].get("title"):
-        out.append(f"- 제목(속성): {data['meta']['title']}")
+    if meaningful_title(data["meta"].get("title", "")):
+        out.append(f"- 제목(파일 속성값, 본문 제목과 다를 수 있음): {data['meta']['title']}")
     page = data["page_setup"]
     if page:
         m = page.get("margin_mm", {})
@@ -414,11 +416,12 @@ def cmd_check(doc: Document, args) -> int:
     if s["by_rule"]:
         out.append("- 규칙별: " + ", ".join(f"{k} {v}" for k, v in s["by_rule"].items()))
     out.append(f"- {data['note']}")
+    out.append("- 괄호 안 '예:'는 규칙의 일반 예시다. 고친 표기는 문제 부분에 규칙을 적용해 직접 쓴다.")
     if data["findings"]:
-        out += ["", "| 수준 | 규칙 | 위치 | 문제 부분(문맥) | 설명 → 권장 표기 |", "| --- | --- | --- | --- | --- |"]
+        out += ["", "| 수준 | 규칙 | 위치 | 문제 부분(문맥) | 설명 (표기 예시) |", "| --- | --- | --- | --- | --- |"]
         for x in data["findings"]:
             out.append(f"| {sev_name[x['severity']]} | {x['rule']} | {md_cell(x['where'])} | "
-                       f"{md_cell(x['context'] or x['match'])} | {md_cell(x['message'])} → {md_cell(x['suggest'])} |")
+                       f"{md_cell(x['context'] or x['match'])} | {md_cell(x['message'])} (예: {md_cell(x['suggest'])}) |")
     if data["truncated"]:
         out.append(f"\n(결과가 많아 {args.max_items}건까지만 표시했습니다. --max-items 로 늘릴 수 있습니다)")
     emit("\n".join(out))

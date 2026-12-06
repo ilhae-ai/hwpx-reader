@@ -203,6 +203,19 @@ class BuiltinReport(unittest.TestCase):
         self.assertIn("{{그대로}} 둔다", texts)
         self.assertEqual(report["leftover_markers"], ["{{그대로}}"])
 
+    def test_repeated_bullets_unused_fields_and_counts(self):
+        report = hwpx_new.make("보고서", {"fields": {"기관명": "x"}, "blocks": [
+            {"style": "□", "text": "□ 중복"}, {"style": "-", "text": "-5% 감소"},
+            {"style": "표", "header": ["a"], "rows": [["b"]]}, {"style": "결론", "text": "끝"}]}, self.out)
+        self.assertTrue(report["ok"], report)
+        texts = [x.text for x in hwpx_core.load(self.out).paragraphs]
+        self.assertIn("□ 중복", texts)
+        self.assertIn("   - -5% 감소", texts)            # 기호가 아닌 '-'는 그대로
+        self.assertTrue(any("기관명" in w for w in report["warnings"]))
+        self.assertTrue(any("'□'" in w for w in report["warnings"]))
+        self.assertEqual(report["data_tables"], 1)
+        self.assertGreater(report["tables"], 1)        # 결론 상자도 표 개체
+
     def test_cli_refuses_to_overwrite_builtin_template(self):
         content = os.path.join(self.tmp.name, "c.json")
         with open(content, "w", encoding="utf-8") as fh:
