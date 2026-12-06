@@ -103,7 +103,8 @@ try {
       $exe = $c[0]; $rest = @($c | Select-Object -Skip 1)
       if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { continue }
       try {
-        $v = & $exe @rest -c 'import sys; print("%d.%d.%d" % sys.version_info[:3]) if sys.version_info >= (3, 7) else sys.exit(1)' 2>$null
+        # 큰따옴표를 넣지 않는다: Windows PowerShell 5.1 은 외부 프로그램에 넘길 때 큰따옴표를 지워 버린다
+        $v = & $exe @rest -c 'import sys; print(sys.version.split()[0]) if sys.version_info >= (3, 7) else sys.exit(1)' 2>$null
         if ($LASTEXITCODE -eq 0 -and $v) { return "$($c -join ' ') ($v)" }
       } catch {}
     }
@@ -130,7 +131,8 @@ try {
           Write-Host '  열려 있는 Claude Code·Codex·터미널은 닫았다가 새로 열어야 Python 을 찾아요.'
           $manual = $false
         } else {
-          Write-Host 'Python 설치를 확인하지 못했어요. 회사 PC 보안 정책으로 막혔을 수 있어요.' -ForegroundColor Yellow
+          Write-Host 'Python 설치를 확인하지 못했어요. PowerShell 창을 닫고 새로 열어 이 명령을 다시 실행해 보세요.' -ForegroundColor Yellow
+          Write-Host '  그래도 안 되면 회사 PC 보안 정책으로 막혔을 수 있어요.'
         }
       } else { Write-Host 'Python 은 설치하지 않았어요.' }
     }
