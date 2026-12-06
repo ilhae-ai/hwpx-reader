@@ -97,6 +97,13 @@ def main() -> int:
             set_cell_text(tc, "{{@표}}" if k == 0 else "")
         for tc in children(trs[1], "tc"):
             set_cell_text(tc, "")
+        # 가운데 열(원본은 긴 설명용 양쪽 정렬)도 끝 열과 같은 가운데 정렬 문단 모양을 쓴다.
+        # 두 문단 모양은 정렬·줄 나눔만 다르고 여백·줄 간격은 같다.
+        body = children(trs[1], "tc")
+        center = children(first_child(body[-1], "subList"), "p")[0].get("paraPrIDRef")
+        for tc in body[1:-1]:
+            for q in children(first_child(tc, "subList"), "p"):
+                q.set("paraPrIDRef", center)
         tbl.set("rowCnt", "2")
         # 표를 담은 문단의 다른 글자는 지운다
         for run in children(p, "run"):

@@ -96,6 +96,13 @@ class BuiltinReport(unittest.TestCase):
         ids = re.findall(r'<hp:tbl id="(\d+)"', xml)
         self.assertEqual(len(ids), len(set(ids)), "표 개체 번호가 겹치면 안 된다")
         self.assertEqual(xml.count('pageBreak="1"'), 1)
+        # 데이터 표 본문 칸은 모든 열이 가운데 정렬
+        with zipfile.ZipFile(self.out) as z:
+            header = z.read("Contents/header.xml").decode()
+        body = re.findall(r"<hp:tr>.*?</hp:tr>", xml[xml.rindex("<hp:tbl "):], re.S)[1]
+        for pp in re.findall(r'<hp:p [^>]*paraPrIDRef="(\d+)"', body):
+            align = re.search(r'<hh:paraPr id="%s".*?<hh:align horizontal="(\w+)"' % pp, header, re.S).group(1)
+            self.assertEqual(align, "CENTER")
         self.assertTrue(os.path.getsize(os.path.join(self.tmp.name, "p.html")) > 5000)
 
     def test_bad_blocks_do_not_save(self):
