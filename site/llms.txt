@@ -1,0 +1,31 @@
+# HWPX 스킬
+
+> ChatGPT·Claude·Claude Code·Codex가 한글(한컴오피스) 문서 .hwpx 파일을 읽고, 양식을 채우고, 새 문서를 만들게 해 주는 무료 스킬 2종(hwpx-reader, hwpx-writer). MIT 라이선스, 파이썬 표준 라이브러리만 사용.
+
+## 스킬
+
+- **hwpx-reader (읽기 전용)**: 첨부한 .hwpx 문서 요약, 표 추출(합친 칸 포함, CSV), 양식 빈칸 찾기, 공문 표기(날짜·시간·금액·붙임) 점검, 문서 모양 HTML 미리보기. 원본을 고치지 않는다.
+- **hwpx-writer (쓰기)**: 양식의 빈 표 칸·이름 붙은 칸·누름틀·○○ 자리표시·체크박스를 채우거나, 보고서 템플릿(□·ㅇ·- 항목, 표, 칸 병합)으로 새 한글 문서를 만든다. 결과는 항상 새 .hwpx 파일과 HTML 미리보기로 준다.
+
+## 설치
+
+- ChatGPT·ChatGPT Work: 플러그인 › 스킬 › 추가 › 컴퓨터에서 업로드 → zip 선택(압축 풀지 않기)
+- claude.ai·Claude 앱: 설정 › 기능에서 코드 실행을 켠 뒤, 사용자 지정 › 스킬 › 스킬 업로드 → zip 선택
+- Claude Code·Codex (macOS·Linux): `curl -fsSL https://hwpx.ilhae.ai/skills/install-skills.sh | zsh`
+- Claude Code·Codex (Windows PowerShell): `irm https://hwpx.ilhae.ai/skills/install-skills.ps1 | iex`
+- 내려받기: [hwpx-reader.zip](https://hwpx.ilhae.ai/skills/hwpx-reader.zip), [hwpx-writer.zip](https://hwpx.ilhae.ai/skills/hwpx-writer.zip)
+
+## 알아 둘 점
+
+- 웹·앱 채팅에서는 코드 실행 기능이 켜져 있어야 한다. 내 컴퓨터에 Python은 필요 없다. Claude Code·Codex에서는 Python 3.7 이상이 필요하다.
+- 구형 .hwp는 지원하지 않는다. 한글에서 .hwpx(한글 표준 문서)로 저장해서 쓴다.
+- 스킬 코드는 인터넷에 접속하지 않는다. 첨부 문서는 사용 중인 AI 서비스에만 전달된다.
+- 그림·스캔 이미지 속 글자는 읽지 못한다. 미리보기는 근사치다.
+
+## 링크
+
+- [소개·설치 페이지](https://hwpx.ilhae.ai/)
+- [GitHub 저장소](https://github.com/ilhae-ai/hwpx-reader)
+- [설치 가이드](https://github.com/ilhae-ai/hwpx-reader/blob/main/docs/설치가이드.md)
+- [질문 예시](https://github.com/ilhae-ai/hwpx-reader/blob/main/docs/사용예시.md)
+- [릴리스·변경 내용](https://github.com/ilhae-ai/hwpx-reader/releases)
