@@ -100,10 +100,15 @@ def main() -> int:
         # 가운데 열(원본은 긴 설명용 양쪽 정렬)도 끝 열과 같은 가운데 정렬 문단 모양을 쓴다.
         # 두 문단 모양은 정렬·줄 나눔만 다르고 여백·줄 간격은 같다.
         body = children(trs[1], "tc")
-        center = children(first_child(body[-1], "subList"), "p")[0].get("paraPrIDRef")
+        last_p = children(first_child(body[-1], "subList"), "p")[0]
+        center = last_p.get("paraPrIDRef")
+        # 글자 모양도 끝 열(11pt)에 맞춘다. 원본 가운데 열(12pt)과는 크기만 다르다.
+        last_char = first_child(last_p, "run").get("charPrIDRef")
         for tc in body[1:-1]:
             for q in children(first_child(tc, "subList"), "p"):
                 q.set("paraPrIDRef", center)
+                for run in children(q, "run"):
+                    run.set("charPrIDRef", last_char)
         tbl.set("rowCnt", "2")
         # 표를 담은 문단의 다른 글자는 지운다
         for run in children(p, "run"):

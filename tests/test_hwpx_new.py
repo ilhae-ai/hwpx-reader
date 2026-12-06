@@ -103,6 +103,10 @@ class BuiltinReport(unittest.TestCase):
         for pp in re.findall(r'<hp:p [^>]*paraPrIDRef="(\d+)"', body):
             align = re.search(r'<hh:paraPr id="%s".*?<hh:align horizontal="(\w+)"' % pp, header, re.S).group(1)
             self.assertEqual(align, "CENTER")
+        # 첫 열(굵게)을 뺀 본문 칸은 글자 모양이 같다(가운데 열 = 끝 열)
+        cells = re.findall(r"<hp:tc .*?</hp:tc>", body, re.S)
+        chars = {re.search(r'charPrIDRef="(\d+)"', tc).group(1) for tc in cells[1:]}
+        self.assertEqual(len(chars), 1)
         self.assertTrue(os.path.getsize(os.path.join(self.tmp.name, "p.html")) > 5000)
 
     def test_bad_blocks_do_not_save(self):
