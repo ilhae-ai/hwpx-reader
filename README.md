@@ -7,7 +7,7 @@ ChatGPT·ChatGPT Work·Claude에 설치해서 쓰는 **한글(HWPX) 문서 읽�
 - 읽기 전용입니다. 문서를 만들거나 편집하지 않습니다.
 - 구형 `.hwp`는 지원하지 않습니다. 한글에서 `.hwpx`로 저장해서 쓰면 됩니다.
 
-**내려받기: [hwpx-reader.zip (최신 버전)](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-reader.zip)** · 설치 방법은 [설치 가이드](docs/설치가이드.md)를 보세요.
+**내려받기: [hwpx-reader.zip (최신 버전)](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-reader.zip)** · 설치 방법은 [설치 가이드](docs/설치가이드.md), 질문 예시는 [사용 예시](docs/사용예시.md)를 보세요.
 
 ## 폴더 구성
 
@@ -16,8 +16,8 @@ ChatGPT·ChatGPT Work·Claude에 설치해서 쓰는 **한글(HWPX) 문서 읽�
 | `skill/hwpx-reader/` | 배포되는 스킬 본체(SKILL.md, scripts, references) |
 | `build.py` | 검사 후 `dist/hwpx-reader.zip` 생성 |
 | `tests/` | 단위 테스트와 샘플 문서 |
-| `docs/설치가이드.md` | 플랫폼별 설치·관리자 배포 방법 |
-| `docs/사용예시.md` | 팀원용 질문 예시 |
+| [`docs/설치가이드.md`](docs/설치가이드.md) | 플랫폼별 설치·관리자 배포 방법 |
+| [`docs/사용예시.md`](docs/사용예시.md) | 팀원용 질문 예시 |
 
 ## 사용법
 
