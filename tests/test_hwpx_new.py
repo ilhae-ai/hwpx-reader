@@ -1,0 +1,151 @@
+"""hwpx-writer 새 문서 만들기(hwpx_new) 테스트.
+
+실행: python3 -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "skill", "hwpx-writer", "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "skill", "hwpx-reader", "scripts"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import hwpx_core  # noqa: E402
+import hwpx_new  # noqa: E402
+from test_hwpx_read import cell, make_hwpx, p, table  # noqa: E402
+
+REPORT_CONTENT = {
+    "title": "시험 보고서",
+    "blocks": [
+        {"style": "제목", "text": "시험 보고서 제목"},
+        {"style": "날짜", "text": "2026. 12."},
+        {"style": "쪽나눔"},
+        {"style": "장", "text": "Ⅰ. 개요"},
+        {"style": "절", "번호": "1", "text": "배경"},
+        {"style": "□", "text": "첫째 항목"},
+        {"style": "ㅇ", "text": "세부 내용\n둘째 줄"},
+        {"style": "-", "text": "하위 내용"},
+        {"style": "*", "text": "주석"},
+        {"style": "결론", "text": "결론 문장"},
+        {"style": "표", "header": ["구분", "내용", "비고"], "rows": [["가", "나", "다"], ["라", "마"]],
+         "widths": [1, 3, 1]},
+        {"style": "본문", "text": "끝 문단"},
+    ],
+}
+
+
+def run_new(*argv):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = hwpx_new.main(list(argv))
+    return code, buf.getvalue()
+
+
+class BuiltinReport(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = os.path.join(self.tmp.name, "보고서.hwpx")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_templates_lists_roles(self):
+        code, text = run_new("templates", "--format", "json")
+        self.assertEqual(code, 0)
+        roles = {r["style"]: r for r in json.loads(text)["templates"][0]["roles"]}
+        for style in ("제목", "장", "절", "□", "ㅇ", "-", "*", "본문", "결론", "표"):
+            self.assertIn(style, roles)
+        self.assertEqual(roles["표"]["kind"], "표")
+        self.assertEqual(roles["제목"]["kind"], "문단")   # 표 상자 안 견본은 일반 문단 견본
+        self.assertEqual(roles["절"]["keys"], ["번호"])
+
+    def test_make_report(self):
+        report = hwpx_new.make("보고서", REPORT_CONTENT, self.out, os.path.join(self.tmp.name, "p.html"))
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["leftover_markers"], [])
+        doc = hwpx_core.load(self.out)
+        texts = [x.text for x in doc.paragraphs]
+        self.assertIn("시험 보고서 제목", texts)
+        self.assertIn("□ 첫째 항목", texts)
+        self.assertIn(" ㅇ 세부 내용\n둘째 줄", texts)
+        self.assertIn("1", texts)
+        self.assertNotIn("{{", "\n".join(texts))
+        data = doc.tables[-1]
+        self.assertEqual(data.grid(), [["구분", "내용", "비고"], ["가", "나", "다"], ["라", "마", ""]])
+        with zipfile.ZipFile(self.out) as z:
+            xml = z.read("Contents/section0.xml").decode()
+            self.assertEqual(z.infolist()[0].filename, "mimetype")
+            self.assertNotIn("Preview/PrvImage.png", z.namelist())
+            self.assertIn("<opf:title>시험 보고서</opf:title>", z.read("Contents/content.hpf").decode())
+        ids = re.findall(r'<hp:tbl id="(\d+)"', xml)
+        self.assertEqual(len(ids), len(set(ids)), "표 개체 번호가 겹치면 안 된다")
+        self.assertEqual(xml.count('pageBreak="1"'), 1)
+        self.assertTrue(os.path.getsize(os.path.join(self.tmp.name, "p.html")) > 5000)
+
+    def test_bad_blocks_do_not_save(self):
+        bad = {"blocks": [{"style": "없는스타일", "text": "x"}, {"style": "표", "rows": "문자열"},
+                          {"style": "표", "header": ["a", "b"], "widths": [1]}]}
+        report = hwpx_new.make("보고서", bad, self.out)
+        self.assertFalse(report["ok"])
+        self.assertEqual([e["error"] for e in report["errors"]], ["unknown_style", "bad_value", "bad_value"])
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_cli(self):
+        content = os.path.join(self.tmp.name, "c.json")
+        with open(content, "w", encoding="utf-8") as fh:
+            json.dump(REPORT_CONTENT, fh, ensure_ascii=False)
+        code, text = run_new("new", "--template", "보고서", "--content", content, "-o", self.out)
+        self.assertEqual(code, 0, text)
+        self.assertTrue(text.startswith("# 새 문서 만들기 결과"))
+        code, text = run_new("new", "--template", "없는템플릿", "--content", content, "-o", self.out)
+        self.assertEqual(code, 1)
+
+
+class CustomTemplate(unittest.TestCase):
+    def test_user_template_with_fields(self):
+        body = (p("{{기관명}} 알림")
+                + p("□ {{@항목}}")
+                + p("", table(2, 2, "<hp:tr>" + cell(0, 0, "{{@일정표}}") + cell(0, 1, "") + "</hp:tr>"
+                              + "<hp:tr>" + cell(1, 0, "") + cell(1, 1, "") + "</hp:tr>"))
+                + p("작성: {{작성자}}"))
+        with tempfile.TemporaryDirectory() as tmp:
+            tpl = os.path.join(tmp, "우리양식.hwpx")
+            make_hwpx(tpl, [body])
+            code, text = run_new("roles", tpl, "--format", "json")
+            info = json.loads(text)
+            self.assertEqual([r["style"] for r in info["roles"]], ["항목", "일정표"])
+            self.assertEqual(info["fields"], ["기관명", "작성자"])
+            out = os.path.join(tmp, "결과.hwpx")
+            report = hwpx_new.make(tpl, {"fields": {"기관명": "ilhae-ai"}, "blocks": [
+                {"style": "항목", "text": "하나"}, {"style": "항목", "text": "둘"},
+                {"style": "일정표", "header": ["날짜", "할 일", "담당"], "rows": [["1일", "준비", "김"]]}]}, out)
+            self.assertTrue(report["ok"], report)
+            self.assertEqual(report["missing_fields"], ["작성자"])
+            doc = hwpx_core.load(out)
+            texts = [x.text for x in doc.body_paragraphs()]
+            self.assertEqual(texts[0], "ilhae-ai 알림")
+            self.assertEqual(texts[1:3], ["□ 하나", "□ 둘"])
+            self.assertEqual(texts[-1], "작성: ")
+            self.assertEqual(doc.tables[0].grid(), [["날짜", "할 일", "담당"], ["1일", "준비", "김"]])
+
+    def test_template_without_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tpl = os.path.join(tmp, "t.hwpx")
+            make_hwpx(tpl, [p("견본 없음")])
+            code, text = run_new("roles", tpl)
+            self.assertEqual(code, 2)
+            self.assertIn("bad_template", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

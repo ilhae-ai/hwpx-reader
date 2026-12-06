@@ -11,6 +11,11 @@
 The regular expressions, the HWPX parser, and all other code in this skill were written
 independently; no upstream source file is copied.
 
+In the hwpx-writer skill, `templates/report.hwpx` was derived from the sample document
+`assets/gyehoek-reference.hwpx` of that repository: its paragraph, character and table
+styles were kept, while all body text was replaced with placeholders and the embedded
+images were removed (see `tools/build_templates.py` in the hwpx-helper repository).
+
 The MIT license permits use, modification, and redistribution provided that the copyright
 and permission notice are retained:
 

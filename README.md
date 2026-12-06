@@ -9,9 +9,11 @@ ChatGPT·ChatGPT Work·Claude에 설치해서 쓰는 **한글(HWPX) 문서 읽�
 
 **내려받기: [hwpx-reader.zip](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-reader.zip) (읽기) · [hwpx-writer.zip](https://github.com/ilhae-ai/hwpx-reader/releases/latest/download/hwpx-writer.zip) (양식 채우기)** · 설치 방법은 [설치 가이드](docs/설치가이드.md), 질문 예시는 [사용 예시](docs/사용예시.md)를 보세요.
 
-## 양식 채우기 스킬 hwpx-writer
+## 쓰기 스킬 hwpx-writer
 
-받은 .hwpx 양식의 빈 표 칸·이름 붙은 칸·누름틀·○○ 자리표시·체크박스를 채워 **새 .hwpx로 저장**하고, 결과를 HTML 미리보기로 보여 줍니다. 원본 서식은 그대로 두고 글자만 바꿉니다.
+- **양식 채우기:** 받은 .hwpx 양식의 빈 표 칸·이름 붙은 칸·누름틀·○○ 자리표시·체크박스를 채워 **새 .hwpx로 저장**합니다. 원본 서식은 그대로 두고 글자만 바꿉니다.
+- **새 문서 만들기 (다음 릴리스, 한컴 확인 중):** 템플릿의 견본 문단(제목·장·□/ㅇ/- 항목·표)을 복제해 새 보고서를 만듭니다. 내장 `보고서` 템플릿이 있고, 팀 서식으로 직접 템플릿을 만들 수도 있습니다([템플릿 만들기](skill/hwpx-writer/references/template-guide.md)).
+- 결과는 HTML 미리보기와 함께 받습니다.
 
 - 읽기 스킬과 따로 설치합니다. 공통 코드가 zip 안에 함께 들어 있어 혼자서도 동작합니다.
 - 빈 문서에서 새 서식을 만들지는 않습니다.
@@ -19,6 +21,9 @@ ChatGPT·ChatGPT Work·Claude에 설치해서 쓰는 **한글(HWPX) 문서 읽�
 ```bash
 python3 skill/hwpx-writer/scripts/hwpx_fill.py slots 양식.hwpx               # 채울 자리 목록
 python3 skill/hwpx-writer/scripts/hwpx_fill.py fill  양식.hwpx --values 값.json -o 결과.hwpx --preview 결과.html
+python3 skill/hwpx-writer/scripts/hwpx_new.py  templates                     # 내장 템플릿과 견본 목록
+python3 skill/hwpx-writer/scripts/hwpx_new.py  new --template 보고서 --content 내용.json -o 새문서.hwpx --preview 새문서.html
+python3 tools/build_templates.py                                           # 내장 템플릿 다시 만들기
 ```
 
 ## 폴더 구성
@@ -26,7 +31,8 @@ python3 skill/hwpx-writer/scripts/hwpx_fill.py fill  양식.hwpx --values 값.js
 | 경로 | 내용 |
 |---|---|
 | `skill/hwpx-reader/` | 배포되는 스킬 본체(SKILL.md, scripts, references) |
-| `skill/hwpx-writer/` | 양식 채우기 스킬(공통 코드는 빌드할 때 읽기 스킬에서 복사) |
+| `skill/hwpx-writer/` | 쓰기 스킬(양식 채우기·새 문서). 공통 코드는 빌드할 때 읽기 스킬에서 복사 |
+| `tools/build_templates.py` | 샘플 문서에서 내장 보고서 템플릿 생성 |
 | `build.py` | 검사 후 `dist/hwpx-reader.zip`, `dist/hwpx-writer.zip` 생성 |
 | `tests/` | 단위 테스트와 샘플 문서 |
 | [`docs/설치가이드.md`](docs/설치가이드.md) | 플랫폼별 설치·관리자 배포 방법 |

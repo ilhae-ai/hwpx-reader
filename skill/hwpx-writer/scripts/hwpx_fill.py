@@ -62,6 +62,83 @@ def emit_json(obj):
 # 섹션 XML 편집기
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 문단 글자 바꾸기 (양식 채우기·새 문서 만들기 공용)
+# ---------------------------------------------------------------------------
+
+def _pieces(p: ET.Element) -> List[Tuple[ET.Element, str, ET.Element]]:
+    """문단에 직접 속한 글자 조각 (담은 요소, 'text'|'tail', 소속 hp:t). 표 안 문단은 제외."""
+    pieces = []
+    for run in children(p, "run"):
+        for t in children(run, "t"):
+            pieces.append((t, "text", t))
+            pieces.extend((c, "tail", t) for c in t)
+    return pieces
+
+
+def _line_breaks(holder: ET.Element, attr: str, t: ET.Element):
+    """조각 글자의 \n을 한글 줄바꿈 요소(hp:lineBreak)로 바꾼다."""
+    text = getattr(holder, attr) or ""
+    if "\n" not in text:
+        return
+    parts = text.split("\n")
+    setattr(holder, attr, parts[0])
+    index = 0 if attr == "text" else list(t).index(holder) + 1
+    ns = t.tag[1:].split("}")[0] if t.tag.startswith("{") else ""
+    for part in reversed(parts[1:]):
+        br = ET.Element(f"{{{ns}}}lineBreak" if ns else "lineBreak")
+        br.tail = part
+        t.insert(index, br)
+
+
+def replace_in_paragraph(p: ET.Element, find: str, value: str, every: bool) -> int:
+    pieces = _pieces(p)
+    texts = [getattr(h, a) or "" for h, a, _ in pieces]
+    joined = "".join(texts)
+    if find not in joined:
+        return 0
+    starts, pos = [], 0
+    for tx in texts:
+        starts.append(pos)
+        pos += len(tx)
+    hits = []
+    i = joined.find(find)
+    while i >= 0:
+        hits.append(i)
+        if not every:
+            break
+        i = joined.find(find, i + len(find))
+    touched = []
+    for hit in reversed(hits):          # 뒤에서부터 바꿔야 앞쪽 위치가 유지된다
+        end = hit + len(find)
+        first = True
+        for k, (holder, attr, _) in enumerate(pieces):
+            a, b = starts[k], starts[k] + len(texts[k])
+            if b <= hit or a >= end or a == b:
+                continue
+            lo, hi = max(hit, a) - a, min(end, b) - a
+            texts[k] = texts[k][:lo] + (value if first else "") + texts[k][hi:]
+            if first:
+                touched.append(k)
+            first = False
+            setattr(holder, attr, texts[k])
+    if "\n" in value:
+        for k in touched:
+            _line_breaks(*pieces[k])
+    return len(hits)
+
+
+def replace_in(el: ET.Element, find: str, value: str, every: bool = True) -> int:
+    """el 아래 모든 문단(표 안 포함)에서 바꾼다."""
+    return sum(replace_in_paragraph(p, find, value, every) for p in el.iter() if local(p.tag) == "p")
+
+
+def drop_linesegs(el: ET.Element):
+    for p in el.iter():
+        for seg in [c for c in p if local(c.tag) == "linesegarray"]:
+            p.remove(seg)
+
+
 class Editor:
     """섹션 XML을 트리로 고친 뒤, 원래 머리(XML 선언·루트 태그의 네임스페이스 선언)를 그대로 살려 저장한다."""
 
@@ -229,44 +306,12 @@ class Editor:
             for p in self.roots[sec].iter():
                 if local(p.tag) != "p":
                     continue
-                # 이 문단에 직접 속한 글자 조각(표 안 문단은 따로 처리됨)
-                pieces = []
-                for run in children(p, "run"):
-                    for t in children(run, "t"):
-                        pieces.append((t, "text"))
-                        pieces.extend((c, "tail") for c in t)
-                texts = [getattr(h, a) or "" for h, a in pieces]
-                joined = "".join(texts)
-                if find not in joined:
-                    continue
-                starts, pos = [], 0
-                for tx in texts:
-                    starts.append(pos)
-                    pos += len(tx)
-                hits = []
-                i = joined.find(find)
-                while i >= 0:
-                    hits.append(i)
+                n = replace_in_paragraph(p, find, value, every)
+                if n:
+                    count += n
+                    self.touch(p)
                     if not every:
-                        break
-                    i = joined.find(find, i + len(find))
-                for hit in reversed(hits):          # 뒤에서부터 바꿔야 앞쪽 위치가 유지된다
-                    end = hit + len(find)
-                    first = True
-                    for k, (holder, attr) in enumerate(pieces):
-                        a, b = starts[k], starts[k] + len(texts[k])
-                        if b <= hit or a >= end or (a == b):
-                            continue
-                        cur = texts[k]
-                        lo, hi = max(hit, a) - a, min(end, b) - a
-                        cur = cur[:lo] + (value if first else "") + cur[hi:]
-                        first = False
-                        texts[k] = cur
-                        setattr(holder, attr, cur)
-                count += len(hits)
-                self.touch(p)
-                if count and not every:
-                    return count
+                        return count
         return count
 
     # 저장 ------------------------------------------------------------------
@@ -280,9 +325,11 @@ class Editor:
             raise HwpxError("save_failed", f"{name}의 루트 태그 이름이 바뀌어 저장을 중단했습니다.")
         return (head + body[body.index(">") + 1:]).encode("utf-8")
 
-    def save(self, out: str):
+    def save(self, out: str, extra: Optional[Dict[str, bytes]] = None, drop: Optional[set] = None):
+        """바뀐 섹션(+ extra로 바꿀 항목)을 반영해 새 파일로 저장. drop의 항목은 뺀다."""
         changed = {name: self.serialize(name) for name in self.dirty}
-        infos = self.pkg.zf.infolist()
+        changed.update(extra or {})
+        infos = [i for i in self.pkg.zf.infolist() if i.filename not in (drop or set())]
         infos.sort(key=lambda i: i.filename != "mimetype")  # mimetype은 맨 앞
         folder = os.path.dirname(os.path.abspath(out))
         os.makedirs(folder, exist_ok=True)

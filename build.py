@@ -30,7 +30,8 @@ SKILLS = {
         "shared": {},
     },
     "hwpx-writer": {
-        "required": ["scripts/hwpx_fill.py"],
+        "required": ["scripts/hwpx_fill.py", "scripts/hwpx_new.py", "templates/report.hwpx",
+                     "references/template-guide.md"],
         # zip 안 경로 → 읽기 스킬의 원본 파일
         "shared": {
             **{f"scripts/{n}": os.path.join(READER, "scripts", n)
