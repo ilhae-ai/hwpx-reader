@@ -21,12 +21,13 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from typing import List, Optional, Set
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from hwpx_core import (  # noqa: E402
-    Document, HwpxError, Table, load, meaningful_title, text_char_count, use_utf8_output,
+    MAX_FILL_CHARS, Document, HwpxError, Table, load, meaningful_title, text_char_count, use_utf8_output,
 )
 import hwpx_analyze  # noqa: E402
 import hwpx_preview  # noqa: E402
@@ -41,9 +42,12 @@ MERGE_LEGEND = "(← 왼쪽 칸과 병합됨, ↑ 위 칸과 병합됨)"
 def csv_safe(value: str) -> str:
     """엑셀이 수식으로 실행하지 않게, =·+·-·@·탭으로 시작하는 칸 앞에 '를 붙인다.
     숫자(-3.5%, +5)와 '-' 한 글자(해당 없음)는 수식이 아니므로 그대로 둔다."""
-    if re.fullmatch(r"[-+]?\d[\d,]*(\.\d+)?%?|-", value or ""):
+    if not value or re.fullmatch(r"[-+]?\d[\d,]*(\.\d+)?%?|-", value):
         return value
-    if value and value[0] in "=+-@\t\r":
+    start = 0
+    while start < len(value) and (value[start].isspace() or unicodedata.category(value[start]) in ("Cc", "Cf")):
+        start += 1
+    if value.startswith(("\t", "\r")) or value.startswith(("=", "+", "-", "@"), start):
         return "'" + value
     return value
 
@@ -61,29 +65,57 @@ def md_cell(text: str) -> str:
 
 
 class UsageError(Exception):
-    pass
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise UsageError("bad_arguments", f"명령이나 옵션을 확인해 주세요 ({message}).")
+
+
+def _number(value):
+    if not re.fullmatch(r"[0-9]{1,18}", value):
+        raise argparse.ArgumentTypeError("0 이상의 정수를 입력해 주세요.")
+    return int(value)
 
 
 def parse_sections(spec: Optional[str], total: int) -> Optional[Set[int]]:
-    """'1-3,5' (1부터) -> {0,1,2,4}."""
-    if not spec:
+    """'1-3,5' (1부터) -> {0,1,2,4}. 끝 번호만 문서 범위로 줄인다."""
+    if spec is None:
         return None
     chosen: Set[int] = set()
     for part in spec.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            a, b = part.split("-", 1)
-            if not a.strip().isdigit() or (b.strip() and not b.strip().isdigit()):
-                raise UsageError(part)
-            lo, hi = int(a), int(b) if b.strip() else total
-            chosen.update(range(lo - 1, hi))
-        else:
-            if not part.isdigit():
-                raise UsageError(part)
-            chosen.add(int(part) - 1)
-    return {i for i in chosen if 0 <= i < total}
+        m = re.fullmatch(r"([0-9]{1,18})(?:\s*-\s*([0-9]{0,18}))?", part.strip())
+        if m:
+            lo = int(m.group(1))
+            hi = lo if m.group(2) is None else int(m.group(2) or total)
+            if 1 <= lo <= total and lo <= hi:
+                chosen.update(range(lo - 1, min(hi, total)))
+                continue
+        raise UsageError("bad_sections", f"--sections 범위를 확인해 주세요. 이 문서는 1~{total}번입니다 (입력: {part}).")
+    return chosen
+
+
+def _check_output(source, path):
+    if not path or (os.path.exists(path) and not os.path.isfile(path)):
+        raise UsageError("bad_output", f"저장할 파일 경로를 확인해 주세요 ({path}).")
+    if os.path.exists(path) and os.path.samefile(source, path):
+        raise UsageError("same_file", "입력 원본과 같은 파일에는 저장할 수 없습니다. 다른 경로를 지정해 주세요.")
+
+
+def _output_file(source, path, **kwargs):
+    # 사전 검사 뒤 링크가 바뀌어도 열린 파일을 확인하기 전에는 절대 비우지 않는다.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666)
+    try:
+        if os.path.samestat(os.stat(source), os.fstat(fd)):
+            raise UsageError("same_file", "입력 원본과 같은 파일에는 저장할 수 없습니다. 다른 경로를 지정해 주세요.")
+        os.ftruncate(fd, 0)
+        return os.fdopen(fd, "w", **kwargs)
+    except Exception:
+        os.close(fd)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -91,8 +123,7 @@ def parse_sections(spec: Optional[str], total: int) -> Optional[Set[int]]:
 # ---------------------------------------------------------------------------
 
 def table_title(t: Table) -> str:
-    g = t.grid()
-    rows, cols = len(g), (len(g[0]) if g else 0)
+    rows, cols = t.dimensions()
     extra = []
     if t.merged_cells:
         extra.append(f"병합 칸 {len(t.merged_cells)}개")
@@ -130,7 +161,11 @@ def table_md(t: Table) -> str:
 
 
 def children_of(doc: Document, location_prefix: str) -> List[Table]:
-    return [t for t in doc.tables if t.location == location_prefix or t.location.startswith(location_prefix + " (")]
+    # 칸과 캡션 모두 같은 상위 표에 속한다. 글상자 안의 표는 위치로 찾는다.
+    if location_prefix.startswith("표 "):
+        parent = int(location_prefix[2:])
+        return [t for t in doc.tables if t.parent == parent]
+    return [t for t in doc.tables if t.location == location_prefix]
 
 
 def render_table_tree(doc: Document, t: Table, out: List[str], done: Set[int]):
@@ -173,14 +208,14 @@ def cmd_info(doc: Document, args) -> int:
             "fields": len(doc.fields),
         },
         "looks_like_gonmun": hwpx_analyze.looks_like_gonmun(doc),
-        "first_lines": [hwpx_analyze.strip_markers(p.text).strip() for p in doc.paragraphs
+        "first_lines": [hwpx_analyze.strip_markers(p.text).strip() for p in doc.text_paragraphs()
                         if hwpx_analyze.strip_markers(p.text).strip()][:8],
         "warnings": doc.warnings,
     }
     chars = data["counts"]["characters"]
     data["reading_hint"] = (
         "짧은 문서: text 한 번에 읽기" if chars < 20000 else
-        "긴 문서: text --sections 로 나눠 읽거나 --max-chars 사용"
+        "긴 문서: text --max-chars 10000으로 읽고 --start-char로 이어 읽기 (여러 섹션은 --sections로 선택)"
     )
     if args.format == "json":
         emit_json(data)
@@ -217,11 +252,23 @@ def cmd_text(doc: Document, args) -> int:
     chosen = parse_sections(args.sections, len(doc.sections))
     multi = len(doc.sections) > 1
 
+    def selected(index):
+        return chosen is None or index in chosen
+
+    def numbered(item):
+        return {**item, "section": item["section"] + 1}
+
+    notes = [n for n in doc.notes if selected(n["section"])]
+    heads = [h for h in doc.headers if h["text"] and selected(h["section"])]
+    boxes = [b for b in doc.textboxes if b["where"] != "body" and selected(b["section"])
+             and not (args.no_tables and b["where"].startswith("표 "))]
     if args.format == "json":
+        if args.start_char:
+            raise UsageError("bad_arguments", "--start-char는 마크다운 출력에서만 사용할 수 있습니다.")
         sections = []
         shown: Set[int] = set()
         for s in doc.sections:
-            if chosen is not None and s["index"] not in chosen:
+            if not selected(s["index"]):
                 continue
             blocks = []
             for p in s["body"]:
@@ -233,29 +280,39 @@ def cmd_text(doc: Document, args) -> int:
                         blocks.append({"type": "table", **doc.tables[num - 1].to_dict()})
                         shown.add(num)
                     elif kind == "textbox":
-                        blocks.append({"type": "textbox", **doc.textboxes[num - 1]})
+                        blocks.append({"type": "textbox", **numbered(doc.textboxes[num - 1])})
             sections.append({"index": s["index"] + 1, "blocks": blocks})
+        warnings = list(doc.warnings)
+        if args.max_chars:
+            warnings.append("JSON은 --max-chars를 적용하지 않고 선택한 섹션 전체를 출력합니다.")
         emit_json({
             "file": os.path.basename(doc.path),
             "sections": sections,
-            "notes": doc.notes,
-            "headers_footers": [h for h in doc.headers if h["text"]],
-            "nested_tables": [t.to_dict() for t in doc.tables if t.parent] if not args.no_tables else [],
+            "notes": [numbered(n) for n in notes],
+            "headers_footers": [numbered(h) for h in heads],
+            "other_textboxes": [numbered(b) for b in boxes],
+            **({"warnings": warnings} if warnings else {}),
+            "nested_tables": [t.to_dict() for t in doc.tables if t.parent and selected(t.section)] if not args.no_tables else [],
             # 각주·머리말·글상자 안의 표처럼 본문 블록에 나오지 않은 표
             "other_tables": [t.to_dict() for t in doc.tables if not t.parent and t.number not in shown
-                             and (chosen is None or t.section in chosen)] if not args.no_tables else [],
+                             and selected(t.section)] if not args.no_tables else [],
         })
         return 0
 
     out: List[str] = [f"# {os.path.basename(doc.path)} — 본문", ""]
+    if doc.warnings:
+        out += ["- 경고: " + " / ".join(doc.warnings), ""]
     done: Set[int] = set()
     for s in doc.sections:
-        if chosen is not None and s["index"] not in chosen:
+        if not selected(s["index"]):
             continue
         if multi:
             out += [f"## 섹션 {s['index'] + 1}", ""]
         for p in s["body"]:
-            visible = hwpx_analyze.strip_markers(p.text).strip()
+            # 실제로 펼치는 개체만으로 된 문단은 중복 표시하지 않는다. 직접 쓴 대괄호는 원문이다.
+            expanded = "".join(f"[표 {n}]" if kind == "table" else f"[글상자 {n}]"
+                               for kind, n in p.objects if kind in ("table", "textbox"))
+            visible = p.text.strip() and p.text.strip() != expanded
             if visible:
                 out.append(p.text.rstrip())
                 out.append("")
@@ -275,25 +332,28 @@ def cmd_text(doc: Document, args) -> int:
                         for t in children_of(doc, f"글상자 {num}"):
                             render_table_tree(doc, t, out, done)
 
-    notes = [n for n in doc.notes if chosen is None or n["section"] in chosen]
+    for b in boxes:
+        out += [f"> **[글상자 {b['number']}]** ({b['where']}) " + b["text"].replace("\n", "\n> "), ""]
     if notes:
         out += ["## 각주·미주", ""] + [f"- [{n['kind']} {n['number']}] {n['text']}" for n in notes] + [""]
-    heads = [h for h in doc.headers if h["text"] and (chosen is None or h["section"] in chosen)]
     if heads:
         out += ["## 머리말·꼬리말", ""] + [f"- {h['kind']}: {h['text']}" for h in heads] + [""]
     rest = [t for t in doc.tables if t.number not in done and not t.parent
-            and (chosen is None or t.section in chosen)] if not args.no_tables else []
+            and selected(t.section)] if not args.no_tables else []
     if rest:
         out += ["## 그 밖의 표 (각주·머리말·글상자 안)", ""]
         for t in rest:
             render_table_tree(doc, t, out, done)
 
     text = "\n".join(out)
-    if args.max_chars and len(text) > args.max_chars:
-        total = len(text)
-        text = text[: args.max_chars].rstrip() + (
-            f"\n\n… (이하 생략: 전체 {total:,}자 중 {args.max_chars:,}자 출력. "
-            f"--sections 옵션으로 나눠 읽거나 --max-chars 값을 늘리세요)")
+    total = len(text)
+    if args.start_char > total:
+        raise UsageError("bad_arguments", f"--start-char가 출력 길이({total}자)를 넘었습니다.")
+    end = args.start_char + args.max_chars if args.max_chars else total
+    text = text[args.start_char:end]
+    if end < total:
+        text += (f"\n\n… (이하 생략: 전체 {total:,}자 중 {len(text):,}자 출력. "
+                 f"이어 읽기 옵션 --start-char {end})")
     emit(text)
     return 0
 
@@ -308,19 +368,23 @@ def cmd_tables(doc: Document, args) -> int:
         wanted = set(args.table)
         missing = sorted(wanted - {t.number for t in tables})
         if missing:
-            emit(f"오류: 표 번호 {missing}이(가) 없습니다. 이 문서의 표는 1~{len(tables)}번입니다.")
-            return 1
+            if not tables:
+                raise UsageError("bad_table", "이 문서에는 표가 없습니다.")
+            raise UsageError("bad_table", f"표 번호 {missing}이(가) 없습니다. 이 문서의 표는 1~{len(tables)}번입니다.")
         tables = [t for t in tables if t.number in wanted]
 
+    if args.fill_merged and sum(t.fill_chars() for t in tables) > MAX_FILL_CHARS:
+        raise HwpxError("too_large", "병합 칸의 반복 글자 수가 한도를 넘습니다. --fill-merged를 빼 주세요.")
     written = []
-    if args.csv_dir:
-        os.makedirs(args.csv_dir, exist_ok=True)
+    if args.csv_dir is not None:
         stem = os.path.splitext(os.path.basename(doc.path))[0]
-        for t in tables:
-            path = os.path.join(args.csv_dir, f"{stem}_표{t.number}.csv")
-            with open(path, "w", encoding="utf-8-sig", newline="") as fh:  # BOM: 엑셀 한글 깨짐 방지
-                csv.writer(fh).writerows([[csv_safe(v) for v in row] for row in t.grid(fill_merged=args.fill_merged)])
-            written.append(path)
+        written = [os.path.join(args.csv_dir, f"{stem}_표{t.number}.csv") for t in tables]
+        for path in written:
+            _check_output(doc.path, path)
+        os.makedirs(args.csv_dir, exist_ok=True)
+        for t, path in zip(tables, written):
+            with _output_file(doc.path, path, encoding="utf-8-sig", newline="") as fh:
+                csv.writer(fh).writerows([csv_safe(v) for v in row] for row in t.grid(fill_merged=args.fill_merged))
 
     if args.format == "json":
         emit_json({"file": os.path.basename(doc.path), "table_count": len(doc.tables),
@@ -347,6 +411,8 @@ def cmd_tables(doc: Document, args) -> int:
 def cmd_structure(doc: Document, args) -> int:
     data = hwpx_analyze.structure(doc, max_items=args.max_items)
     if args.format == "json":
+        # writer가 쓰는 내부 좌표는 0부터, CLI가 보여 주는 섹션 번호는 1부터다.
+        data["click_here_fields"] = [{**f, "section": f["section"] + 1} for f in data["click_here_fields"]]
         emit_json({"file": os.path.basename(doc.path), **data})
         return 0
     s, f, o = data["summary"], data["formatting"], data["objects"]
@@ -407,6 +473,9 @@ def cmd_structure(doc: Document, args) -> int:
 # ---------------------------------------------------------------------------
 
 def cmd_check(doc: Document, args) -> int:
+    unknown = set(args.rule or []) - hwpx_analyze.RULE_CODES
+    if unknown:
+        raise UsageError("bad_rule", "알 수 없는 점검 규칙입니다. " + ", ".join(sorted(unknown)))
     data = hwpx_analyze.check(doc, rules=args.rule, max_findings=args.max_items, strict=args.strict)
     if args.format == "json":
         emit_json({"file": os.path.basename(doc.path), **data})
@@ -436,7 +505,7 @@ def cmd_check(doc: Document, args) -> int:
 # ---------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="HWPX(한글) 문서 읽기·분석")
+    ap = _ArgumentParser(description="HWPX(한글) 문서 읽기·분석")
     sub = ap.add_subparsers(dest="command", required=True)
 
     def add(name, help_text):
@@ -448,17 +517,18 @@ def build_parser() -> argparse.ArgumentParser:
     add("info", "파일 점검과 문서 개요")
     p = add("text", "본문 추출(표는 제자리에 마크다운으로)")
     p.add_argument("--sections", help="읽을 섹션(1부터), 예: 1-3,5")
-    p.add_argument("--max-chars", type=int, default=0, help="출력 글자 수 상한(0=무제한)")
+    p.add_argument("--max-chars", type=_number, default=0, help="마크다운 글자 수 상한(0=무제한, JSON에는 미적용)")
+    p.add_argument("--start-char", type=_number, default=0, help="마크다운에서 건너뛸 글자 수(기본 0)")
     p.add_argument("--no-tables", action="store_true", help="표 내용 대신 [표 N] 자리표시만")
     p = add("tables", "표를 행·열 격자로 추출")
-    p.add_argument("--table", type=int, action="append", help="표 번호(여러 번 지정 가능)")
+    p.add_argument("--table", type=_number, action="append", help="표 번호(여러 번 지정 가능)")
     p.add_argument("--csv-dir", help="표마다 CSV 파일(UTF-8 BOM)로 저장할 폴더")
     p.add_argument("--fill-merged", action="store_true", help="CSV·JSON 격자에서 병합 칸에 같은 값을 채움")
     p = add("structure", "빈칸·양식 필드·서식 통계")
-    p.add_argument("--max-items", type=int, default=200, help="목록별 최대 항목 수")
+    p.add_argument("--max-items", type=_number, default=200, help="목록별 최대 항목 수")
     p = add("check", "공문 표기 점검")
     p.add_argument("--rule", action="append", help="특정 규칙만 검사(여러 번 지정 가능)")
-    p.add_argument("--max-items", type=int, default=300, help="최대 표시 건수")
+    p.add_argument("--max-items", type=_number, default=300, help="최대 표시 건수")
     p.add_argument("--strict", action="store_true", help="공문이 아니어도 공문 기준 심각도 그대로 적용")
     p = add("preview", "문서 모양을 HTML 미리보기 파일로 저장")
     p.add_argument("--out", "-o", help="저장할 .html 경로(기본: 현재 폴더의 '<파일이름>_미리보기.html')")
@@ -467,11 +537,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_preview(doc: Document, args) -> int:
-    html_text, stats = hwpx_preview.render(args.file, images=not args.no_images)
-    out = args.out or f"{os.path.splitext(os.path.basename(args.file))[0]}_미리보기.html"
+    out = args.out if args.out is not None else f"{os.path.splitext(os.path.basename(args.file))[0]}_미리보기.html"
+    _check_output(args.file, out)
+    html_text, stats = hwpx_preview.render_document(doc, images=not args.no_images)
     folder = os.path.dirname(os.path.abspath(out))
     os.makedirs(folder, exist_ok=True)
-    with open(out, "w", encoding="utf-8") as f:
+    with _output_file(args.file, out, encoding="utf-8", newline="") as f:
         f.write(html_text)
     result = {"ok": True, "file": os.path.abspath(out), **stats}
     if args.format == "json":
@@ -484,6 +555,8 @@ def cmd_preview(doc: Document, args) -> int:
         f"- 쪽 단위: {stats['pages']} (문서에 넣은 쪽 나눔 기준)",
         f"- 표 {stats['tables']}개, 글상자 {stats['textboxes']}개, 그림 {stats['images']}개",
     ]
+    for warning in stats["warnings"]:
+        lines.append(f"- 경고: {warning}")
     if stats["images_skipped"]:
         lines.append(f"- 표시하지 못한 그림 {stats['images_skipped']}개(지원하지 않는 형식·용량 초과·--no-images): 자리만 표시")
     lines.append("- 근사치 미리보기입니다. 자동 쪽 나눔·글꼴·떠 있는 개체 위치는 한컴오피스와 다를 수 있습니다.")
@@ -497,16 +570,20 @@ COMMANDS = {"info": cmd_info, "text": cmd_text, "tables": cmd_tables, "structure
 
 def main(argv: Optional[List[str]] = None) -> int:
     use_utf8_output()
-    args = build_parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    # 인수 해석 도중에도 요청한 오류 형식을 지킨다.
+    as_json = "--format=json" in argv or any(a == "--format" and b == "json" for a, b in zip(argv, argv[1:]))
 
     def fail(code: str, message: str, status: int) -> int:
-        if args.format == "json":
+        if as_json:
             emit_json({"ok": False, "error": code, "message": message})
         else:
             emit(f"{'읽기 실패' if status == 2 else '사용법 오류'} [{code}]: {message}")
         return status
 
     try:
+        args = build_parser().parse_args(argv)
+        as_json = args.format == "json"
         doc = load(args.file)
         return COMMANDS[args.command](doc, args)
     except HwpxError as exc:
@@ -514,7 +591,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     except RecursionError:
         return fail("too_deep", "문서 구조가 비정상적으로 깊어 읽기를 중단했습니다.", 2)
     except UsageError as exc:
-        return fail("bad_sections", f"--sections 형식이 아닙니다: {exc} (예: 1-3,5)", 1)
+        return fail(exc.code, str(exc), 1)
+    except OSError as exc:
+        return fail("bad_output", f"파일을 저장할 수 없습니다. 출력 경로와 권한을 확인해 주세요 ({exc}).", 1)
 
 
 if __name__ == "__main__":

@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import posixpath
 import re
+import struct
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
@@ -25,6 +27,19 @@ MAX_FILE_BYTES = 300 * 1024 * 1024        # .hwpx 파일 자체 크기
 MAX_ENTRIES = 10_000                      # ZIP 항목 수
 MAX_XML_BYTES = 80 * 1024 * 1024          # XML 항목 하나의 압축 해제 크기
 MAX_TOTAL_XML_BYTES = 400 * 1024 * 1024   # 읽는 XML 전체 합계
+
+MAX_XML_TAGS = 1_000_000                 # 파트 하나의 '<' 개수. 실제 문서는 쪽당 500개쯤(28쪽 계획서 1만 5천 개)이라 2천 쪽 분량까지 허용
+MAX_TOTAL_XML_TAGS = 2_000_000           # 문서 전체 합계
+MAX_GRID_CELLS = 1_000_000               # 문서 전체 행 배열·격자 및 병합 순회 한도
+MAX_FILL_CHARS = 4_000_000               # 병합으로 추가 복제되는 글자
+_ZIP_ERRORS = (zipfile.BadZipFile, RuntimeError, OSError, EOFError, ValueError, OverflowError,
+               struct.error, zlib.error)
+try:
+    import lzma
+except ImportError:  # 선택 확장이 없어도 일반 DEFLATE 문서는 읽는다.
+    pass
+else:
+    _ZIP_ERRORS += (lzma.LZMAError,)
 
 OLE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 ZIP_SIGNATURES = (b"PK\x03\x04", b"PK\x05\x06")
@@ -72,6 +87,9 @@ def first_desc(el, name: str):
 
 
 def to_int(value, default: int = 0) -> int:
+    # HWPUNIT·개체 ID보다 훨씬 긴 숫자는 정수·실수로 변환하지 않는다.
+    if isinstance(value, str) and len(value.strip()) > 20:
+        raise HwpxError("invalid_number", "문서의 숫자 속성이 허용 범위를 벗어났습니다.")
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -126,14 +144,21 @@ def _depth_ok(root) -> bool:
 def _parse_xml(data: bytes, name: str):
     # DTD·엔티티 선언은 정상 HWPX에 쓰이지 않는다. 엔티티 확장 공격을 원천 차단.
     # HWPX의 XML은 UTF-8이다. UTF-16·32처럼 0 바이트가 섞인 인코딩은 아래 글자 검사를 피해 갈 수 있어 받지 않는다.
-    if b"\x00" in data[:64] or data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        raise HwpxError("unsafe_xml", f"{name}이(가) UTF-8이 아닌 인코딩이라 읽지 않습니다.")
-    head = data[:4096].upper()
-    if b"<!DOCTYPE" in head or b"<!ENTITY" in data.upper():
+    if data.count(b"<") > MAX_XML_TAGS:
+        raise HwpxError("too_complex", f"{name}의 XML 태그 수가 안전 한도를 넘었습니다.")
+    if re.search(br"<!DOCTYPE|<!ENTITY", data, re.I):
         raise HwpxError("unsafe_xml", f"{name}에 허용되지 않는 DTD/엔티티 선언이 있어 읽기를 중단했습니다.")
     try:
-        root = ET.fromstring(data)
-    except ET.ParseError as exc:
+        xml = data.decode("utf-8-sig")
+        decl = re.match(r"<\?xml\s[^?]*", xml)
+        enc = re.search(r"""\bencoding\s*=\s*["']([^"']*)""", decl.group(), re.I) if decl else None
+        if "\x00" in xml or (enc and enc.group(1).lower() not in ("utf-8", "utf8")):
+            raise ValueError
+    except ValueError:
+        raise HwpxError("unsafe_xml", f"{name}이(가) UTF-8이 아닌 인코딩이라 읽지 않습니다.")
+    try:
+        root = ET.fromstring(xml)
+    except (ET.ParseError, LookupError, ValueError) as exc:
         raise HwpxError("broken_xml", f"{name}의 XML이 손상되어 읽을 수 없습니다 ({exc}).")
     if not _depth_ok(root):
         raise HwpxError("too_deep", f"{name}의 XML이 비정상적으로 깊게 중첩되어 있어 읽기를 중단했습니다.")
@@ -179,7 +204,7 @@ class Package:
 
         try:
             self.zf = zipfile.ZipFile(path)
-        except zipfile.BadZipFile:
+        except _ZIP_ERRORS:
             raise HwpxError("broken_zip", "파일이 손상되었거나 ZIP 구조가 올바르지 않아 열 수 없습니다.")
 
         infos = self.zf.infolist()
@@ -187,6 +212,8 @@ class Package:
             raise HwpxError("too_many_entries", "파일 안의 항목 수가 비정상적으로 많아 읽기를 중단했습니다.")
         self.infos = {i.filename: i for i in infos}
         self._xml_total = 0
+        self._tag_total = 0
+        self._counted_xml = set()
 
         names = set(self.infos)
         if "mimetype" in names:
@@ -195,7 +222,7 @@ class Package:
         else:
             self.mimetype = ""
         has_section = any(re.match(r"Contents/section\d+\.xml$", n) for n in names)
-        if self.mimetype != HWPX_MIMETYPE and not has_section:
+        if self.mimetype != HWPX_MIMETYPE and not has_section and "Contents/content.hpf" not in names:
             if "word/document.xml" in names:
                 raise HwpxError("not_hwpx", "워드 문서(.docx)입니다. 이 스킬은 한글 HWPX 문서만 읽습니다.")
             if "xl/workbook.xml" in names:
@@ -206,7 +233,8 @@ class Package:
 
     def _check_encryption(self):
         if "META-INF/manifest.xml" in self.infos:
-            raw = self.read_bytes("META-INF/manifest.xml", limit=1024 * 1024)
+            raw = self._xml_bytes("META-INF/manifest.xml", limit=1024 * 1024)
+            _parse_xml(raw, "META-INF/manifest.xml")
             if b"encryption-data" in raw:
                 raise HwpxError(
                     "encrypted",
@@ -221,42 +249,78 @@ class Package:
         info = self.infos.get(name)
         if info is None:
             raise HwpxError("missing_part", f"문서 안에 {name}이(가) 없습니다.")
-        with self.zf.open(info) as fh:
-            data = fh.read(limit + 1)
+        if info.flag_bits & 1:
+            raise HwpxError("encrypted", f"{name}에 암호가 걸려 있어 읽을 수 없습니다.")
+        if info.file_size > limit:
+            raise HwpxError("too_large", f"{name}의 압축 해제 크기가 안전 한도를 넘습니다.")
+        try:
+            with self.zf.open(info) as fh:
+                data = fh.read(limit + 1)
+        except NotImplementedError:
+            raise HwpxError("unsupported_compression", f"{name}의 압축 방식을 지원하지 않습니다.")
+        except _ZIP_ERRORS:
+            raise HwpxError("broken_zip", f"ZIP 안의 {name}이(가) 손상되어 읽을 수 없습니다.")
         if len(data) > limit:
             raise HwpxError("too_large", f"{name}의 압축 해제 크기가 한도를 넘어 읽기를 중단했습니다(압축 폭탄 의심).")
         return data
 
-    def read_xml(self, name: str):
-        data = self.read_bytes(name)
+    def _xml_bytes(self, name: str, limit: int = MAX_XML_BYTES) -> bytes:
+        data = self.read_bytes(name, limit)
+        # content.hpf 등 여러 번 읽는 파트도 크기와 태그 수는 한 번만 더한다.
+        if name in self._counted_xml:
+            return data
         self._xml_total += len(data)
         if self._xml_total > MAX_TOTAL_XML_BYTES:
             raise HwpxError("too_large", "문서 XML 전체 크기가 한도를 넘어 읽기를 중단했습니다.")
-        return _parse_xml(data, name)
+        self._tag_total += data.count(b"<")
+        if self._tag_total > MAX_TOTAL_XML_TAGS:
+            raise HwpxError("too_complex", "문서 전체 XML 태그 수가 안전 한도를 넘었습니다.")
+        self._counted_xml.add(name)
+        return data
+
+    def read_xml(self, name: str):
+        return _parse_xml(self._xml_bytes(name), name)
 
     def section_names(self) -> List[str]:
         """본문 섹션 파일을 문서 순서대로 돌려준다(content.hpf의 spine 기준)."""
-        ordered: List[str] = []
+        ordered = {}
+        listed = set()
+        self.unresolved_spine = {}
         if self.has("Contents/content.hpf"):
             try:
                 root = self.read_xml("Contents/content.hpf")
+            except HwpxError as exc:
+                if exc.code != "broken_xml":
+                    raise
+            else:
                 hrefs = {}
-                for item in root.iter():
-                    if local(item.tag) == "item":
-                        hrefs[item.get("id")] = item.get("href", "")
-                for ref in root.iter():
-                    if local(ref.tag) == "itemref":
-                        href = hrefs.get(ref.get("idref"), "")
-                        href = posixpath.normpath(href) if href else ""
-                        if re.match(r"Contents/section\d+\.xml$", href) and self.has(href) and href not in ordered:
-                            ordered.append(href)
-            except HwpxError:
-                ordered = []
-        found = sorted((n for n in self.infos if re.match(r"Contents/section\d+\.xml$", n)),
-                       key=lambda n: int(re.findall(r"\d+", n)[-1]))
+                for manifest in children(root, "manifest"):
+                    for item in children(manifest, "item"):
+                        href = posixpath.normpath(item.get("href", ""))
+                        relative = posixpath.normpath(posixpath.join("Contents", href))
+                        if re.fullmatch(r"(?:section\d+|header)\.xml", href) or (
+                                not self.has(href) and self.has(relative)):
+                            href = relative
+                        if item.get("id"):
+                            hrefs[item.get("id")] = href
+                        if re.fullmatch(r"Contents/section\d+\.xml", href):
+                            listed.add(href)
+                for ref in (r for spine in children(root, "spine") for r in children(spine, "itemref")):
+                    key = ref.get("idref", "")
+                    href = hrefs.get(key)
+                    if not href or not self.has(href):
+                        self.unresolved_spine[key] = href
+                    if not href and re.fullmatch(r"section\d+", key):
+                        href = f"Contents/{key}.xml"
+                        listed.add(href)
+                    if href in listed and self.has(href):
+                        ordered[href] = None
+        self.missing_sections = sorted(listed.difference(self.infos))
+        found = sorted((n for n in self.infos if re.fullmatch(r"Contents/section\d+\.xml", n)),
+                       key=lambda n: to_int(re.search(r"\d+", n).group()))
         # 목록(spine)에 빠진 섹션 파일도 버리지 않고 뒤에 붙인다
         self.unlisted_sections = [n for n in found if n not in ordered] if ordered else []
-        return ordered + self.unlisted_sections if ordered else found
+        return list(ordered) + self.unlisted_sections if ordered else found
 
 
 # ---------------------------------------------------------------------------
@@ -274,10 +338,22 @@ class Table:
         self.caption = ""
         self.cells: List[dict] = []     # {row,col,rowspan,colspan,text,name,header}
 
-    def grid(self, fill_merged: bool = False) -> List[List[str]]:
-        """행×열 격자. 병합으로 가려진 칸은 ''(fill_merged면 원래 값 반복)."""
+    def fill_chars(self) -> int:
+        return sum(len(c["text"]) * (c["rowspan"] * c["colspan"] - 1) for c in self.cells)
+
+    def dimensions(self) -> Tuple[int, int]:
+        # 행·열 속성이 없어도 실제 칸과 병합 범위로 크기를 복원한다.
         rows = max([self.rows] + [c["row"] + c["rowspan"] for c in self.cells])
         cols = max([self.cols] + [c["col"] + c["colspan"] for c in self.cells])
+        return rows, cols
+
+    def grid(self, fill_merged: bool = False) -> List[List[str]]:
+        """행×열 격자. 병합으로 가려진 칸은 ''(fill_merged면 원래 값 반복)."""
+        rows, cols = self.dimensions()
+        if not rows or not cols:
+            return []
+        if fill_merged and self.fill_chars() > MAX_FILL_CHARS:
+            raise HwpxError("too_large", "병합 칸의 반복 글자 수가 한도를 넘습니다. --fill-merged를 빼 주세요.")
         grid = [["" for _ in range(cols)] for _ in range(rows)]
         for c in self.cells:
             for r in range(c["row"], c["row"] + c["rowspan"]):
@@ -288,8 +364,9 @@ class Table:
 
     def merge_map(self) -> List[List[str]]:
         """각 칸의 상태: 'cell'(실제 칸), 'left'(왼쪽 칸과 병합), 'up'(위 칸과 병합), 'none'(빈 자리)."""
-        rows = max([self.rows] + [c["row"] + c["rowspan"] for c in self.cells])
-        cols = max([self.cols] + [c["col"] + c["colspan"] for c in self.cells])
+        rows, cols = self.dimensions()
+        if not rows or not cols:
+            return []
         m = [["none" for _ in range(cols)] for _ in range(rows)]
         for c in self.cells:
             for r in range(c["row"], c["row"] + c["rowspan"]):
@@ -308,13 +385,14 @@ class Table:
 
     def to_dict(self, fill_merged: bool = False) -> dict:
         grid = self.grid(fill_merged=fill_merged)
+        rows, cols = self.dimensions()
         return {
             "number": self.number,
-            "section": self.section,
+            "section": self.section + 1,
             "location": self.location,
             "parent_table": self.parent,
-            "rows": len(grid),
-            "cols": len(grid[0]) if grid else 0,
+            "rows": rows,
+            "cols": cols,
             "caption": self.caption,
             "merged_cells": [
                 {"row": c["row"], "col": c["col"], "rowspan": c["rowspan"], "colspan": c["colspan"], "text": c["text"]}
@@ -346,6 +424,8 @@ class Document:
         self.meta: Dict[str, str] = {}
         self.preview_text = ""
         self.sections: List[dict] = []          # {index, name, page, body: [Paragraph]}
+        self.declared_sections: Optional[int] = None
+        self.unresolved_spine: Dict[str, Optional[str]] = {}  # idref → 누락 경로(목록에 없으면 None)
         self.paragraphs: List[Paragraph] = []   # 모든 위치의 문단(본문·표·글상자·머리말…)
         self.tables: List[Table] = []
         self.textboxes: List[dict] = []         # {number, section, text}
@@ -364,6 +444,10 @@ class Document:
     # 편의 함수 ---------------------------------------------------------
     def body_paragraphs(self) -> List[Paragraph]:
         return [p for s in self.sections for p in s["body"]]
+
+    def text_paragraphs(self):
+        # 그림·도형 캡션은 상위 문단 글에도 포함된다. 표 캡션은 별도 문단으로만 존재한다.
+        return (p for p in self.paragraphs if p.where not in ("그림 캡션", "도형 캡션"))
 
     def char_style(self, char_pr_id: str) -> dict:
         cp = self.char_props.get(char_pr_id, {})
@@ -390,6 +474,8 @@ class _Parser:
     def __init__(self, doc: Document):
         self.doc = doc
         self.section = 0
+        self.note_counts = Counter()
+        self.grid_cells = 0
 
     # 문단 --------------------------------------------------------------
     def paragraphs(self, parent, where: str, out: Optional[List[Paragraph]] = None) -> List[Paragraph]:
@@ -443,6 +529,9 @@ class _Parser:
             ref = img.get("binaryItemIDRef", "") if img is not None else ""
             self.doc.images.append({"ref": ref, "section": self.section, "where": para.where})
             parts.append(f"[그림 {ref}]" if ref else "[그림]")
+            caption = self.caption(el, "그림 캡션")
+            if caption:
+                parts.append(" " + caption)
         elif name == "equation":
             script = first_desc(el, "script")
             text = "".join(script.itertext()).strip() if script is not None else ""
@@ -480,7 +569,8 @@ class _Parser:
             })
         elif name in ("footNote", "endNote"):
             kind = "각주" if name == "footNote" else "미주"
-            number = sum(1 for n in self.doc.notes if n["kind"] == kind) + 1
+            self.note_counts[kind] += 1
+            number = self.note_counts[kind]
             sub = first_child(c, "subList")
             texts = [p.text for p in self.paragraphs(sub, f"{kind} {number}")] if sub is not None else []
             self.doc.notes.append({"kind": kind, "number": number, "section": self.section,
@@ -501,7 +591,7 @@ class _Parser:
             cname = local(c.tag)
             if cname == "drawText":
                 number = len(self.doc.textboxes) + 1
-                entry = {"number": number, "section": self.section, "text": ""}
+                entry = {"number": number, "section": self.section, "where": para.where, "text": ""}
                 self.doc.textboxes.append(entry)
                 sub = first_child(c, "subList")
                 paras = self.paragraphs(sub, f"글상자 {number}") if sub is not None else []
@@ -510,12 +600,16 @@ class _Parser:
                 para.objects.append(("textbox", number))
             elif cname in _SHAPES_WITH_TEXT or cname in ("pic", "tbl", "equation"):
                 self.inline(c, parts, para)
-            elif cname == "caption":
-                sub = first_child(c, "subList")
-                if sub is not None:
-                    for p in self.paragraphs(sub, para.where):
-                        if p.text.strip():
-                            parts.append(p.text)
+        caption = self.caption(el, "도형 캡션")
+        if caption:
+            parts.append(" " + caption)
+
+    def caption(self, el, where: str) -> str:
+        cap = first_child(el, "caption")
+        sub = first_child(cap, "subList") if cap is not None else None
+        if sub is None:
+            return ""
+        return " ".join(p.text for p in self.paragraphs(sub, where) if p.text.strip())
 
     # 표 ----------------------------------------------------------------
     def table(self, tbl, where: str) -> Table:
@@ -528,17 +622,15 @@ class _Parser:
         t.rows = min(max(0, to_int(tbl.get("rowCnt"))), MAX_TABLE_ROWS)
         t.cols = min(max(0, to_int(tbl.get("colCnt"))), MAX_TABLE_COLS)
 
-        cap = first_child(tbl, "caption")
-        if cap is not None:
-            sub = first_child(cap, "subList")
-            if sub is not None:
-                t.caption = " ".join(p.text for p in self.paragraphs(sub, f"표 {number} 캡션") if p.text.strip())
+        t.caption = self.caption(tbl, f"표 {number} 캡션")
 
         row_index = -1
         for tr in children(tbl, "tr"):
             row_index += 1
             col_guess = 0
             for tc in children(tr, "tc"):
+                if (not t.rows and "rowCnt" in tbl.attrib) or (not t.cols and "colCnt" in tbl.attrib):
+                    raise HwpxError("broken_xml", f"표 {number}에 칸이 있지만 행 또는 열 수가 잘못되었습니다.")
                 addr = first_child(tc, "cellAddr")
                 span = first_child(tc, "cellSpan")
                 row = to_int(addr.get("rowAddr"), row_index) if addr is not None else row_index
@@ -559,6 +651,12 @@ class _Parser:
                     "row": row, "col": col, "rowspan": rowspan, "colspan": colspan,
                     "text": text, "name": tc.get("name", ""), "header": tc.get("header") == "1",
                 })
+        # 희소 격자와 서로 겹치는 병합도 실제 할당·순회 전에 합산한다.
+        rows, cols = t.dimensions()
+        spans = sum(c["rowspan"] * c["colspan"] for c in t.cells)
+        self.grid_cells += max(1, rows) + max(rows * cols, spans)
+        if self.grid_cells > MAX_GRID_CELLS:
+            raise HwpxError("too_complex", "표 격자 또는 병합 칸 수가 안전 한도를 넘었습니다.")
         return t
 
     # 섹션 ----------------------------------------------------------------
@@ -601,6 +699,8 @@ def _page_setup(sec_pr) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 
 def _parse_header(doc: Document, root):
+    if root.get("secCnt") is not None:
+        doc.declared_sections = to_int(root.get("secCnt"), -1)
     for face in root.iter():
         if local(face.tag) == "fontface":
             lang = face.get("lang", "")
@@ -660,12 +760,16 @@ def load(path: str) -> Document:
             doc.version = {k: v.get(k) for k in ("major", "minor", "micro", "buildNumber", "application", "appVersion")
                            if v.get(k)}
         except HwpxError as exc:
+            if exc.code != "broken_xml":
+                raise
             doc.warnings.append(exc.message)
 
     if pkg.has("Contents/content.hpf"):
         try:
             _parse_content_hpf(doc, pkg.read_xml("Contents/content.hpf"))
         except HwpxError as exc:
+            if exc.code != "broken_xml":
+                raise
             doc.warnings.append(exc.message)
     for item in doc.bin_items:
         info = pkg.infos.get(item["href"])
@@ -675,6 +779,8 @@ def load(path: str) -> Document:
         try:
             _parse_header(doc, pkg.read_xml("Contents/header.xml"))
         except HwpxError as exc:
+            if exc.code != "broken_xml":
+                raise
             doc.warnings.append(f"서식 정보(header.xml)를 읽지 못했습니다: {exc.message}")
 
     if pkg.has("Preview/PrvText.txt"):
@@ -683,13 +789,29 @@ def load(path: str) -> Document:
 
     parser = _Parser(doc)
     names = pkg.section_names()
+    for name in pkg.missing_sections:
+        doc.warnings.append(f"목록에 있는 {name}이(가) 없어 본문 일부를 읽지 못했습니다.")
+    if not names and pkg.missing_sections:
+        raise HwpxError("missing_part", doc.warnings[-1])
     if not names:
         raise HwpxError("no_sections", "문서 본문(Contents/section*.xml)을 찾을 수 없습니다.")
+    doc.unresolved_spine = pkg.unresolved_spine
+    for key, href in doc.unresolved_spine.items():
+        reason = f"{href} 파일이 없습니다" if href else "manifest에 대응하는 항목이 없습니다"
+        doc.warnings.append(f'content.hpf의 spine 참조(idref="{key}")를 확인할 수 없습니다. {reason}.')
     for name in getattr(pkg, "unlisted_sections", []):
         doc.warnings.append(f"{name}이(가) 문서 목록(content.hpf)에 없어 맨 뒤에 붙여 읽었습니다.")
-    for index, name in enumerate(names):
+    for name in names:
         root = pkg.read_xml(name)
-        doc.sections.append(parser.section_root(root, index, name))
+        if local(root.tag) != "sec":
+            doc.warnings.append(f"{name}의 최상위 요소가 섹션(sec)이 아니어서 건너뛰었습니다.")
+            continue
+        doc.sections.append(parser.section_root(root, len(doc.sections), name))
+    if not doc.sections:
+        raise HwpxError("broken_xml", doc.warnings[-1])
+    if doc.declared_sections is not None and doc.declared_sections != len(doc.sections):
+        doc.warnings.append(f"header.xml의 섹션 수(secCnt={doc.declared_sections})와 실제로 읽은 "
+                            f"섹션 수({len(doc.sections)})가 다릅니다. 본문 누락 여부를 확인해 주세요.")
     return doc
 
 
@@ -707,5 +829,5 @@ def char_usage(doc: Document) -> Counter:
 
 
 def text_char_count(doc: Document) -> int:
-    marker = re.compile(r"\[(표|그림|글상자|각주|미주) [^\]]*\]|\[그림\]|\[수식: [^\]]*\]")
-    return sum(len(re.sub(r"\s", "", unscript(marker.sub("", p.text)))) for p in doc.paragraphs)
+    marker = re.compile(r"\[(표|그림|글상자|각주|미주) [^\[\]]*\]|\[그림\]|\[수식: [^\[\]]*\]")
+    return sum(len(re.sub(r"\s", "", unscript(marker.sub("", p.text)))) for p in doc.text_paragraphs())

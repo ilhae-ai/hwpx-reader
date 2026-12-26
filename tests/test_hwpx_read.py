@@ -11,10 +11,13 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+from pathlib import Path
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "skill", "hwpx-reader", "scripts")
@@ -337,6 +340,579 @@ class Errors(unittest.TestCase):
         self.assertEqual(json.loads(out)["error"], "hwp_binary")
 
 
+class Review(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.path = str(self.folder / "시험.hwpx")
+        self.out = str(self.folder / "결과.html")
+
+    def result(self, cmd, *args, status=0):
+        code, out = run_cli(cmd, self.path, *args, "--format", "json")
+        self.assertEqual(code, status, out[:500])
+        data = json.loads(out)
+        if status:
+            self.assertFalse(data["ok"])
+            self.assertRegex(data["message"], "[가-힣]")
+        return data
+
+    def parts(self, change):
+        with zipfile.ZipFile(self.path) as z:
+            parts = {name: z.read(name) for name in z.namelist()}
+        change(parts)
+        with zipfile.ZipFile(self.path, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, data in parts.items():
+                z.writestr(name, data)
+
+    @staticmethod
+    def ctrl(tag, body):
+        return f"<hp:ctrl><hp:{tag}><hp:subList>{body}</hp:subList></hp:{tag}></hp:ctrl>"
+
+    @staticmethod
+    def box(text):
+        return "<hp:rect><hp:drawText><hp:subList>" + p(text) + "</hp:subList></hp:drawText></hp:rect>"
+
+    @staticmethod
+    def one_cell(text="", inner=""):
+        return table(1, 1, "<hp:tr>" + cell(0, 0, text, inner=inner) + "</hp:tr>")
+
+    def test_source_aliases(self):
+        make_hwpx(self.path, [p("", self.one_cell("원본") * 2)])
+        original = Path(self.path).read_bytes()
+        os.link(self.path, self.out)
+        for target in (self.path, self.out):
+            self.assertEqual(self.result("preview", "-o", target, status=1)["error"], "same_file")
+        target = self.folder / "시험_표2.csv"
+        os.symlink(self.path, str(target))
+        self.assertEqual(self.result("tables", "--csv-dir", str(self.folder), status=1)["error"], "same_file")
+        self.assertFalse((self.folder / "시험_표1.csv").exists())
+        self.assertEqual(Path(self.path).read_bytes(), original)
+
+    def test_preview_budgets(self):
+        pic = '<hp:pic><hc:img binaryItemIDRef="a"/></hp:pic>'
+        first = p("본문", self.ctrl("header", p("", pic)) + self.ctrl("footer", p("꼬리말")))
+        make_hwpx(self.path, [first + p("다음").replace("<hp:p ", '<hp:p pageBreak="1" ') * 2])
+
+        def picture(parts):
+            key = "Contents/content.hpf"
+            parts[key] = parts[key].replace(b"</opf:manifest>", b'<opf:item id="a" href="BinData/a.bmp"/></opf:manifest>')
+            parts["BinData/a.bmp"] = b"BM" * 50
+        self.parts(picture)
+        html, stats = hwpx_preview.render(self.path)
+        self.assertEqual((html.count("data:image/"), stats["image_bytes"]), (3, 300))
+        self.assertEqual(stats["html_bytes"], len(html.encode()))
+        for limit, size in (("MAX_TOTAL_IMAGE_BYTES", 250), ("MAX_REPEAT_BYTES", 10)):
+            with mock.patch.object(hwpx_preview, limit, size):
+                html, stats = hwpx_preview.render(self.path)
+                self.assertEqual((html.count("꼬리말"), html.count("data:image/"), stats["image_bytes"]), (1, 1, 100))
+                self.assertIn("첫 쪽", stats["warnings"][0])
+                self.assertEqual(stats["html_bytes"], len(html.encode()))
+        with mock.patch.object(hwpx_preview, "MAX_HTML_BYTES", 500):
+            self.assertEqual(self.result("preview", "-o", self.out, "--no-images", status=2)["error"], "too_large")
+            self.assertFalse(Path(self.out).exists())
+
+    def test_long_scans(self):
+        for cmd, value in (("info", "[그림 " * 50000), ("check", "1" * 200000),
+                           ("check", "1" + ",000" * 50000), ("structure", "앞" + " " * 200000 + "뒤"),
+                           ("structure", "  년" + " " * 200000 + "뒤")):
+            make_hwpx(self.path, [p(value)])
+            self.result(cmd)
+
+    def test_xml_tag_budget(self):
+        make_hwpx(self.path, ["<hp:p/>" * hwpx_core.MAX_XML_TAGS])
+        with mock.patch.object(hwpx_core.ET, "fromstring", wraps=hwpx_core.ET.fromstring) as parse:
+            self.assertEqual(self.result("info", status=2)["error"], "too_complex")
+            self.assertTrue(all(len(call[0][0]) < 10000 for call in parse.call_args_list))
+
+    def test_xml_part_totals(self):
+        hpf, manifest = "Contents/content.hpf", "META-INF/manifest.xml"
+        header, section = "Contents/header.xml", "Contents/section0.xml"
+        for parts, status in (({hpf: 700000, section: 650000}, 0),
+                              ({manifest: 700000, header: 700000, section: 700000}, 2)):
+            with self.subTest(parts=parts):
+                make_hwpx(self.path, [p("본문")])
+
+                def pad(data):
+                    for name, count in parts.items():
+                        data[name] += b"<!--" + b"<" * count + b"-->"
+
+                self.parts(pad)
+                result = self.result("info", status=status)
+                if status:
+                    self.assertEqual(result["error"], "too_complex")
+                else:
+                    self.assertEqual(result["sections"], 1)
+
+    def test_xml_exact_totals_and_reread(self):
+        make_hwpx(self.path, [p("첫째"), p("둘째")], manifest="<manifest><!--<<<<--></manifest>")
+        with zipfile.ZipFile(self.path) as z:
+            parts = {n: z.read(n) for n in z.namelist() if n != "mimetype"}
+        for limit, total, error in (("MAX_TOTAL_XML_BYTES", sum(map(len, parts.values())), "too_large"),
+                                    ("MAX_TOTAL_XML_TAGS", sum(v.count(b"<") for v in parts.values()), "too_complex")):
+            with self.subTest(limit=limit):
+                with mock.patch.object(hwpx_core, limit, total):
+                    self.assertEqual(self.result("info")["sections"], 2)
+                    pkg = hwpx_core.Package(self.path)
+                    with pkg.zf:
+                        for name in list(parts) * 2:
+                            pkg.read_xml(name)
+                with mock.patch.object(hwpx_core, limit, total - 1):
+                    self.assertEqual(self.result("info", status=2)["error"], error)
+
+    def test_manifest_byte_limit(self):
+        for extra in (0, 1):
+            manifest = "<manifest/>"
+            make_hwpx(self.path, [p("본문")], manifest=manifest.ljust(1024 * 1024 + extra))
+            if extra:
+                self.assertEqual(self.result("info", status=2)["error"], "too_large")
+            else:
+                self.assertEqual(self.result("info")["sections"], 1)
+
+    def test_merged_budget(self):
+        merged = table(100, 100, "<hp:tr>" + cell(0, 0, "가" * 250, 100, 100) + "</hp:tr>")
+        make_hwpx(self.path, [p("", merged * 2)])
+        dest = self.folder / "csv"
+        with mock.patch.object(hwpx_core.Table, "grid", side_effect=AssertionError):
+            err = self.result("tables", "--fill-merged", "--csv-dir", str(dest), status=2)
+            self.assertEqual(err["error"], "too_large")
+        self.assertFalse(dest.exists())
+        self.assertEqual(len(self.result("tables")["tables"]), 2)
+
+    def test_empty_table_row_budget(self):
+        empty = table(10000, 0, "")
+        make_hwpx(self.path, [p("", empty * 100)])
+        with mock.patch.object(hwpx_core, "range", side_effect=AssertionError, create=True):
+            tables = self.result("tables")["tables"]
+            self.assertEqual(len(tables), 100)
+            self.assertTrue(all(t["grid"] == [] for t in tables))
+            self.assertEqual(hwpx_core.load(self.path).tables[0].merge_map(), [])
+        make_hwpx(self.path, [p("", empty * 101)])
+        self.assertEqual(self.result("tables", status=2)["error"], "too_complex")
+        make_hwpx(self.path, [p("", table(0, 100, "") + '<hp:tbl rowCnt="10000"/>' + "<hp:tbl/>")])
+        self.assertEqual([t["grid"] for t in self.result("tables")["tables"]], [[], [], []])
+        make_hwpx(self.path, [p("", table(10000, 0, "<hp:tr>" + cell(0, 0, "값") + "</hp:tr>"))])
+        self.assertEqual(self.result("tables", status=2)["error"], "broken_xml")
+        make_hwpx(self.path, [p("", table(2, 1, "") * 2)])
+        with mock.patch.object(hwpx_core, "MAX_GRID_CELLS", 7):
+            self.assertEqual(self.result("info", status=2)["error"], "too_complex")
+
+    def test_clip_sections(self):
+        make_hwpx(self.path, [p("본문")])
+        expected = self.result("text", "--sections", "1")
+        with mock.patch.object(hwpx_read, "range", wraps=range, create=True) as ranges:
+            self.assertEqual(self.result("text", "--sections", "1-1000000"), expected)
+            ranges.assert_called_once_with(0, 1)
+
+    def test_incomplete_sections(self):
+        for missing in (False, True):
+            for count in (1, 2):
+                make_hwpx(self.path, [p("정상")] * count, raw_sections={0: "<html/>"})
+                if missing:
+                    self.parts(lambda parts: parts.pop("Contents/section0.xml"))
+                if count == 1:
+                    self.assertEqual(self.result("info", status=2)["error"], "missing_part" if missing else "broken_xml")
+                else:
+                    info = self.result("info")
+                    self.assertEqual(info["sections"], 1)
+                    self.assertIn("section0.xml", info["warnings"][0])
+                    self.assertIn("section0.xml", run_cli("info", self.path)[1])
+                    self.assertIn("정상", hwpx_preview.render(self.path)[0])
+
+    def test_section_count_and_spine_warnings(self):
+        header = HEADER_XML.replace("<hh:head ", '<hh:head secCnt="28" ')
+        make_hwpx(self.path, [p("본문")] * 27, header=header)
+        doc = hwpx_core.load(self.path)
+        self.assertEqual((doc.declared_sections, len(doc.sections)), (28, 27))
+        for cmd in ("info", "text"):
+            warnings = self.result(cmd)["warnings"]
+            self.assertRegex(warnings[0], r"secCnt=28.*27")
+            self.assertIn(warnings[0], run_cli(cmd, self.path)[1])
+
+        def references(parts):
+            key = "Contents/content.hpf"
+            parts[key] = parts[key].replace(
+                b"</opf:manifest>", b'<opf:item id="head" href="header.xml"/>'
+                b'<opf:item id="extra" href="Contents/appendix.xml"/></opf:manifest>').replace(
+                b"</opf:spine>", b'<opf:itemref idref="head"/><opf:itemref idref="bodyB"/>'
+                b'<opf:itemref idref="extra"/></opf:spine>')
+        make_hwpx(self.path, [p("본문")])
+        self.parts(references)
+        self.assertEqual(hwpx_core.load(self.path).unresolved_spine,
+                         {"bodyB": None, "extra": "Contents/appendix.xml"})
+        info = self.result("info")
+        self.assertEqual(info["sections"], 1)
+        self.assertEqual(len(info["warnings"]), 2)
+        for value in ("bodyB", "extra", "appendix.xml"):
+            self.assertIn(value, " ".join(info["warnings"]))
+            self.assertIn(value, run_cli("info", self.path)[1])
+
+    def test_deflate_without_optional_modules(self):
+        make_hwpx(self.path, [p("본문")])
+        code = ('import runpy, sys; sys.modules["_lzma"] = sys.modules["_bz2"] = None; '
+                'sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")')
+        proc = subprocess.run([sys.executable, "-S", "-c", code, os.path.join(SCRIPTS, "hwpx_read.py"),
+                               "info", self.path, "--format", "json"], capture_output=True, encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["first_lines"], ["본문"])
+
+    def test_xml_encodings(self):
+        for enc in ("ISO-8859-1", "X-NO-SUCH", "EUC-KR"):
+            xml = f'<?xml version="1.0" encoding="{enc}"?><sec/>'
+            make_hwpx(self.path, [""], raw_sections={0: xml})
+            self.assertEqual(self.result("info", status=2)["error"], "unsafe_xml")
+        make_hwpx(self.path, [""], raw_sections={0: b"<sec>\xff</sec>"})
+        self.assertEqual(self.result("info", status=2)["error"], "unsafe_xml")
+
+    def test_late_declarations(self):
+        for decl in ('<!DOCTYPE sec [<!ATTLIST sec a CDATA "1">]>', '<!ENTITY a "a">'):
+            make_hwpx(self.path, [""], raw_sections={0: " " * 5000 + decl + "<sec/>"})
+            self.assertEqual(self.result("tables", status=2)["error"], "unsafe_xml")
+
+    def test_zip_member_errors(self):
+        with zipfile.ZipFile(self.path, "w") as z:
+            z.writestr("Contents/section0.xml", "<sec>old</sec>")
+        raw = Path(self.path).read_bytes()
+        for error, offset, value in (("broken_zip", 0, 0), ("encrypted", 6, 1), ("unsupported_compression", 8, 99)):
+            data = bytearray(raw)
+            if offset:
+                data[offset] = data[data.index(b"PK\x01\x02") + offset + 2] = value
+            else:
+                data = data.replace(b"old", b"new")
+            Path(self.path).write_bytes(data)
+            self.assertEqual(self.result("info", status=2)["error"], error)
+
+    def test_invalid_sizes(self):
+        make_hwpx(self.path, [p("", SEC_PR.replace("84188", "9" * 400))])
+        self.assertEqual(self.result("info", status=2)["error"], "invalid_number")
+        border = '<hh:borderFill><hh:leftBorder type="SOLID" width="1.2.3 mm"/></hh:borderFill>'
+        make_hwpx(self.path, [p("가")], header=HEADER_XML.replace("</hh:head>", border + "</hh:head>"))
+        self.assertEqual(self.result("preview", "-o", self.out, status=2)["error"], "invalid_number")
+
+    def test_literal_markers(self):
+        eq = "<hp:equation><hp:script>E=mc^2</hp:script></hp:equation>"
+        pic = '<hp:pic><hc:img binaryItemIDRef="image1"/></hp:pic>'
+        make_hwpx(self.path, [p("", eq) + p("", pic) + p("[그림 1]") + p("[표 7]") + p("[수식: 원문]")])
+        for out in (run_cli("text", self.path)[1], run_cli("text", self.path, "--format", "json")[1],
+                    hwpx_preview.render(self.path)[0]):
+            for token in ("E=mc^2", "그림 image1", "[그림 1]", "[표 7]", "[수식: 원문]"):
+                self.assertIn(token, out)
+
+    def test_cell_textbox(self):
+        make_hwpx(self.path, [p("", self.one_cell(inner=self.box("지급 한도 300만원")))])
+        for fmt in ("md", "json"):
+            out = run_cli("text", self.path, "--format", fmt)[1]
+            self.assertIn("지급 한도 300만원", out)
+            self.assertIn("표 1 (1,1)", out)
+        self.assertIn("지급 한도 300만원", hwpx_preview.render(self.path)[0])
+
+    def test_selected_objects(self):
+        def body(label):
+            ctrl = self.ctrl("header", p(label)) + self.ctrl("footNote", p(label, self.one_cell(label)))
+            inner = self.one_cell(label) + self.box(label)
+            return p(label, ctrl + self.box(label) + self.one_cell(label, inner))
+        make_hwpx(self.path, [body("첫째"), body("둘째")])
+        for i, other in ((1, "둘째"), (2, "첫째")):
+            data = self.result("text", "--sections", str(i))
+            self.assertNotIn(other, str(data))
+            self.assertEqual(data["sections"][0]["index"], i)
+            for key in ("notes", "headers_footers", "nested_tables", "other_tables", "other_textboxes"):
+                self.assertEqual([obj["section"] for obj in data[key]], [i])
+            for block in data["sections"][0]["blocks"]:
+                if block["type"] != "paragraph":
+                    self.assertEqual(block["section"], i)
+
+    def test_section_headers_notes(self):
+        body = p("첫째", self.ctrl("header", p("일반 공지")) + self.ctrl("footNote", p("가")))
+        body += p("출처", self.ctrl("endNote", p("나")))
+        make_hwpx(self.path, [body, p("둘째", self.ctrl("header", p("별첨 전용"))), p("셋째")])
+        html, _ = hwpx_preview.render(self.path)
+        self.assertEqual((html.count("일반 공지"), html.count("별첨 전용")), (1, 1))
+        self.assertIn("각주 1)", html)
+        self.assertIn("미주 1)", html)
+        self.assertEqual(html.count('class="noteref">1)'), 2)
+
+    def test_object_captions(self):
+        def cap(value):
+            return "<hp:caption><hp:subList>" + p(value) + "</hp:subList></hp:caption>"
+        tbl = self.one_cell("500").replace("<hp:tr>", cap("단위는 백만 원") + "<hp:tr>")
+        pic = "<hp:pic>" + cap("자료 출처 통계청") + "</hp:pic>"
+        shape = "<hp:rect>" + cap("도형 설명") + "</hp:rect>"
+        make_hwpx(self.path, [p("", tbl) + p("", pic) + p("", shape)])
+        for out in (run_cli("text", self.path)[1], run_cli("text", self.path, "--format", "json")[1],
+                    hwpx_preview.render(self.path, images=False)[0]):
+            for text in ("단위는 백만 원", "자료 출처 통계청", "도형 설명"):
+                self.assertIn(text, out)
+
+    def test_table_in_caption(self):
+        cap = "<hp:caption><hp:subList>" + p("", self.one_cell("단위 백만원")) + "</hp:subList></hp:caption>"
+        outer = self.one_cell("100").replace("<hp:tr>", cap + "<hp:tr>")
+        make_hwpx(self.path, [p("", outer), p("다른 섹션")])
+        nested = self.result("text")["nested_tables"][0]
+        self.assertEqual((nested["parent_table"], nested["location"]), (1, "표 1 캡션"))
+        self.assertEqual(nested["grid"], [["단위 백만원"]])
+        md = run_cli("text", self.path)[1]
+        self.assertEqual(md.count("단위 백만원"), 1)
+        self.assertLess(md.index("단위 백만원"), md.index("다른 섹션"))
+        for args in (["--sections", "2"], ["--no-tables"]):
+            self.assertNotIn("단위 백만원", run_cli("text", self.path, *args)[1])
+
+    def test_merged_labels_boxes(self):
+        rows = "<hp:tr>" + cell(0, 0, "성명", 2) + cell(0, 1) + "</hp:tr><hp:tr>" + cell(1, 1) + "</hp:tr>"
+        body = p("", table(2, 2, rows)) + p("☐ 동의\n☑ 거절\n ✔ 기타\n □ 안내\n■ 설명")
+        make_hwpx(self.path, [body])
+        data = self.result("structure")
+        self.assertEqual([item["label"] for item in data["empty_cells"]], ["성명", "성명"])
+        self.assertEqual(data["summary"]["placeholders"], {"체크박스": 3})
+
+    def notation(self, *lines):
+        make_hwpx(self.path, [p("수신  각 학교장") + p("제목  안내") + "".join(p(t) for t in lines)])
+        return self.result("check", "--strict")["summary"]["by_rule"]
+
+    def test_notation_context(self):
+        pairs = [
+            ("DATE_NO_SPACE", "2026. 3.4.(수)", "2026. 3. 4.(수)"),
+            ("DATE_NO_SPACE", "2026.3. 4.", "2026. 3. 4."),
+            ("TIME_AMPM", "오후 3:30", "오후 회의는 15:30"),
+            ("MONEY_CHEONWON", "학교 단위 지원액은 345천원입니다.", "(단위: 천원) 345"),
+            ("MONEY_WON_SPACE", "참가비는 15,000 원입니다.", "참가비는 15,000원입니다. 1 원칙, 2 원인"),
+            ("MONEY_WON_SPACE", "15,000 원을 납부", "15,000원을 납부"),
+            ("BUNIM_SPACE", "붙임 신청서 1부.", "붙임  신청서 1부."),
+        ]
+        for code, bad, good in pairs:
+            with self.subTest(code=code, bad=bad):
+                self.assertIn(code, self.notation(bad + "  끝."))
+                self.assertNotIn(code, self.notation(good + "  끝."))
+        self.assertFalse(self.notation("붙임 파일을 확인해 주세요.", "오후 3시간 동안 진행합니다.  끝."))
+        make_hwpx(self.path, [p("", self.one_cell("(단위: 천원)"))])
+        self.assertFalse(self.result("check")["findings"])
+
+    def test_times_vs_ratios(self):
+        rules = self.notation("일시: 9:30, 10:30 중 선택", "참석 비율은 1:15로 조정합니다.  끝.")
+        self.assertEqual(rules, {"TIME_NO_ZERO": 1})
+        self.assertEqual(self.result("check")["findings"][0]["match"], "9:30")
+        self.assertIn("TIME_COLON_SPACE", self.notation("일시: 9 : 30  끝."))
+        self.assertFalse(self.notation("축척 1:25,000, 비율은 1:15, 비율 1 : 15, 09:30, 10:30  끝."))
+
+    def test_won_endings_and_words(self):
+        rule = "MONEY_WON_SPACE"
+        rules = self.notation("비용 15,000 원입니다. 예산 10,000 원보다 큽니다.",
+                              "신청 금액 3,000 원으로부터 6,000 원까지",
+                              "급식비 5,000 원이나 6,000 원으로 결정합니다.  끝.")
+        self.assertEqual(rules, {rule: 6})
+        for suffix in ("씩", "정도", "이며", "까지는", "보다도", "으로부터의", "정도만"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.notation(f"5,000 원{suffix}  끝."), {rule: 1})
+        for word in ("원칙", "원인", "원래", "원장", "원본", "원활", "원하는", "원칙으로"):
+            with self.subTest(word=word):
+                self.assertNotIn(rule, self.notation(f"5,000 {word}  끝."))
+
+    def test_won_nominal_and_unit_endings(self):
+        rule = "MONEY_WON_SPACE"
+        self.notation("지원 금액은 50,000 원임.", "포인트는 1,000 원당 1점 부여",
+                      "급식비 5,000 원에다 간식비 3,000 원 추가", "기준액은 20,000 원으로서 전년도와 동일함.",
+                      "특별지원금 3,000 원뿐입니다.", "중학교 수학 단원 4 원의 성질", "제1 원칙과 2 원인  끝.")
+        hits = self.result("check", "--rule", rule)["findings"]
+        self.assertEqual([f["match"] for f in hits],
+                         ["50,000 원", "1,000 원", "5,000 원", "3,000 원", "20,000 원", "3,000 원"])
+        for suffix in ("임을", "당", "에다가", "으로써", "뿐", "뿐만 아니라", "가량", "씩입니다"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.notation(f"지원금 500 원{suffix}  끝."), {rule: 1})
+                self.assertNotIn(rule, self.notation(f"지원금 500원{suffix}  끝."))
+
+    def test_won_possessive_context(self):
+        rule = "MONEY_WON_SPACE"
+        for noun in ("성질", "넓이", "중심", "둘레", "방정식", "반지름", "작도", "정의"):
+            with self.subTest(noun=noun):
+                self.assertNotIn(rule, self.notation(f"수학 단원 4 원의 {noun}  끝."))
+        self.assertEqual(self.notation("10,000 원의 예산과 500 원의 할인 혜택  끝."), {rule: 2})
+        self.assertNotIn(rule, self.notation("제2 원당초등학교, 3 원인, 4 원칙  끝."))
+
+    @staticmethod
+    def row_table(*rows):
+        trs = "".join("<hp:tr>" + "".join(cell(r, c, v) for c, v in enumerate(row)) + "</hp:tr>"
+                      for r, row in enumerate(rows))
+        return p("", table(len(rows), len(rows[0]), trs))
+
+    def test_end_mark_six_documents(self):
+        intro = p("수신  전체") + p("제목  안내")
+        sender, issue = p("한빛초등학교장"), p("시행  한빛초-123")
+        signed = p("신청하시기 바랍니다.  끝.") + sender
+        cases = [
+            ("end2", p("신청하세요.  끝.") + sender + issue, 0),
+            ("endtable", p("다음과 같이 안내합니다.") + self.row_table(["별첨 1부.  끝."]), 0),
+            ("footer", signed + p("수신자  관내 초등학교장, 중학교장") + issue, 0),
+            ("footer2", signed + p("주무관  김하늘    교장  이한빛") + issue, 0),
+            ("footertbl", signed + self.row_table(["시행", "한빛초-123", "접수", "2026. 12. 6."]), 0),
+            ("body", p("장소  본관 2층 복도 끝.") + p("접수 기간  2026. 12. 1. ~ 12. 6."), 1),
+        ]
+        for name, body, expected in cases:
+            with self.subTest(name=name):
+                make_hwpx(self.path, [intro + body])
+                data = self.result("check", "--rule", "END_MARK_MISSING")
+                self.assertTrue(data["looks_like_gonmun"])
+                self.assertEqual(data["summary"]["total"], expected)
+
+    def test_end_mark_recipient_and_approval_lines(self):
+        rule = "END_MARK_MISSING"
+        trailer = ("발신 명의  한빛교육지원청교육장", "수신처", "관내 초등학교, 중학교", "각 교육지원청",
+                   "주무관 홍길동  교감 김철수  교장 이영희", "기안 김하늘  검토 김바다  협조 홍해빛",
+                   "결재 이한빛  전결 박도담  대결 김민수", "시행 (2026. 12. 6.)", "접수: 교육과-12",
+                   "주소 서울시", "전화 02-123-4567", "팩스 02-123-4568", "E-mail: a@example.org",
+                   "홈페이지 https://example.org", "공개 구분  부분공개")
+        self.assertNotIn(rule, self.notation("신청하세요.  끝.", *trailer))
+        self.assertIn(rule, self.notation("신청하세요.", *trailer))
+        for line in trailer[4:] + ("접수 (2026. 12. 6.(일))", "대결 김한빛", "협조 이한빛", "전결 박도담"):
+            with self.subTest(line=line):
+                self.assertNotIn(rule, self.notation("신청하세요.  끝.", line))
+        for line in ("시행 일정  2026. 12. 1.", "접수 기간 (2026. 12. 6.)", "시행 계획", "접수 방법: 방문",
+                     "접수 2026-12-01 ~ 2026-12-31", "시행", "접수"):
+            with self.subTest(line=line):
+                self.assertIn(rule, self.notation("장소  복도 끝.", line, *trailer))
+
+    def test_end_mark_mixed_table_rows(self):
+        intro = p("수신  전체") + p("제목  안내") + p("장소  복도 끝.")
+        footer = (["기안", "홍길동", "전결", "김철수"], ["시 행", "행정과-5", "접 수", "2026. 3. 2."],
+                  ["전화", "02-123-4567", "공개구분", "공개"])
+        for label, expected in (("수신처", 0), ("시행 일정", 1), ("접수 기간", 1)):
+            with self.subTest(label=label):
+                make_hwpx(self.path, [intro + self.row_table([label, "가", "나", "다"], *footer)])
+                self.assertEqual(self.result("check", "--rule", "END_MARK_MISSING")["summary"]["total"], expected)
+
+    def test_end_mark_table_headers_and_values(self):
+        intro = p("수신  전체") + p("제목  안내")
+        end = p("신청하세요.  끝.")
+        for body in (self.row_table(["전화", "02-123-4567  끝."]),
+                     end + self.row_table(["주무관", "교감", "교장"], ["홍길동", "김철수", "이영희"]),
+                     end + self.row_table(["시행", "접수"], ["한빛초-123", "2026. 12. 6."]),
+                     end + self.row_table(["수신처", "총무과, 교육과"], ["", "기획과, 운영과"])):
+            with self.subTest(body=body):
+                make_hwpx(self.path, [intro + body])
+                self.assertEqual(self.result("check", "--rule", "END_MARK_MISSING")["summary"]["total"], 0)
+
+    def test_end_mark_before_trailer(self):
+        rule = "END_MARK_MISSING"
+        self.assertNotIn(rule, self.notation("신청하세요.  끝.", "한빛초등학교장", "시행  한빛초-123"))
+        trailer = ("", "○○시장", "기안자 김담당", "검토자 이과장", "결재 박시장", "시행 총무과-1",
+                   "접수  행정과-2", "우 12345 서울시", "주소: 서울시", "전화 02-123-4567",
+                   "전자우편 test@example.com", "")
+        self.assertNotIn(rule, self.notation("신청하세요.  끝.", *trailer))
+        self.assertIn(rule, self.notation("신청하세요.", *trailer))
+        for line in ("신청서를 제출하시기 바랍니다.", "접수 방법을 확인하세요.", "시행 계획을 제출합니다."):
+            self.assertIn(rule, self.notation("장소: 복도 끝.", line, *trailer))
+
+    def test_end_mark_in_last_body_table(self):
+        intro = p("수신  전체") + p("제목  안내") + p("다음과 같이 안내합니다.")
+        tbl = self.one_cell("별첨 1부.  끝.")
+        for body, expected in ((p("", tbl), 0), (p("", tbl) + p("한빛초등학교장"), 0),
+                               (p("신청서를 제출하세요.", tbl), 1), (p("", tbl) + p("계속됩니다."), 1),
+                               (p("", self.ctrl("footNote", p("", tbl))), 1),
+                               (p("", self.ctrl("footer", p("끝."))), 1)):
+            with self.subTest(body=body):
+                make_hwpx(self.path, [intro + body])
+                self.assertEqual(self.result("check", "--rule", "END_MARK_MISSING")["summary"]["total"], expected)
+
+    def test_end_and_attachment(self):
+        self.assertIn("END_MARK_MISSING", self.notation("장소: 복도 끝.", "신청서를 제출하세요."))
+        self.assertFalse(self.notation("장소: 복도 끝.", "제출하세요.  끝.", ""))
+        self.assertFalse(self.notation("이하 빈칸"))
+        self.assertIn("BUNIM_SINGLE_NUMBER", self.notation("붙임  1. 2026. 2. 3. 회의록 1부.  끝."))
+        self.assertFalse(self.notation("붙임  1. 2026. 2. 3. 회의록 1부.", "  2. 서식 1부.  끝."))
+
+    def test_csv_leading_controls(self):
+        make_hwpx(self.path, [p("", self.one_cell(" =1+1"))])
+        name = self.result("tables", "--csv-dir", str(self.folder))["csv_files"][0]
+        for skip in (False, True):
+            with open(name, encoding="utf-8-sig") as fh:
+                self.assertEqual(next(csv.reader(fh, skipinitialspace=skip)), ["' =1+1"])
+        for value in (" \t@x", "\ufeff+1+1", "\x01 -1+1", "\u00a0=1"):
+            self.assertEqual(hwpx_read.csv_safe(value), "'" + value)
+
+    def test_rule_filter(self):
+        self.notation("오후 3시", "붙임  1. 신청서 1부.")
+        for code in ("TIME_AMPM", "BUNIM_SINGLE_NUMBER", "END_MARK_MISSING"):
+            self.assertEqual(self.result("check", "--rule", code)["summary"]["by_rule"], {code: 1})
+        self.assertEqual(self.result("check", "--rule", "TYPO", status=1)["error"], "bad_rule")
+
+    def test_output_usage(self):
+        make_hwpx(self.path, [p("", self.one_cell("값"))])
+        for cmd, option, arg in (("preview", "-o", str(self.folder)), ("tables", "--csv-dir", self.path),
+                                 ("tables", "--table", "2")):
+            self.result(cmd, option, arg, status=1)
+            self.assertEqual(run_cli(cmd, self.path, option, arg)[0], 1)
+
+    def test_text_offset(self):
+        make_hwpx(self.path, [p("가" * 20500 + "마지막 문장")])
+        self.assertIn("--start-char", run_cli("info", self.path)[1])
+        whole = run_cli("text", self.path)[1]
+        first = run_cli("text", self.path, "--max-chars", "100")[1]
+        self.assertIn("--start-char 100", first)
+        rest = run_cli("text", self.path, "--start-char", "100")[1]
+        self.assertEqual(first.split("\n\n…")[0] + rest, whole)
+        data = self.result("text", "--max-chars", "100")
+        self.assertIn("--max-chars", data["warnings"][0])
+        self.assertIn("마지막 문장", data["sections"][0]["blocks"][0]["text"])
+        self.result("text", "--start-char", "1", status=1)
+
+    def test_bad_cli_arguments(self):
+        make_hwpx(self.path, [p("본문")])
+        for spec in ("9", "0", "3-1", "²", "", "-2", "1,,2", "1-0", "1,2", "9" * 5000):
+            self.assertEqual(self.result("text", "--sections", spec, status=1)["error"], "bad_sections")
+        for cmd, option in (("text", "--max-chars"), ("text", "--start-char"), ("check", "--max-items"),
+                            ("structure", "--max-items"), ("tables", "--table")):
+            self.result(cmd, option, "-1", status=1)
+        self.result("info", "--bad", status=1)
+        self.assertEqual(run_cli("info", self.path, "--bad")[0], 1)
+
+    def test_repeat_counts(self):
+        self.assertEqual(self.notation("오후 3시 시작, 다음 날 오후 3시 종료.  끝."), {"TIME_AMPM": 2})
+        data = self.result("check", "--max-items", "1")
+        self.assertEqual(data["summary"]["total"], 2)
+        self.assertEqual(len(data["findings"]), 1)
+        self.assertTrue(data["truncated"])
+        self.assertFalse(self.notation("15:00 시작, 다음 날 15:00 종료.  끝."))
+        cap = "<hp:caption><hp:subList>" + p("오후 3시 통계") + "</hp:subList></hp:caption>"
+        make_hwpx(self.path, [p("", "<hp:pic>" + cap + "</hp:pic>")])
+        self.assertEqual(self.result("check")["summary"]["by_rule"], {"TIME_AMPM": 1})
+
+    def test_severity_guidance(self):
+        make_hwpx(self.path, [p("오후 3시") + p("담당자 ○○○")])
+        for options, level in (([], "warning"), (["--strict"], "error")):
+            items = self.result("check", *options)["findings"]
+            self.assertEqual({x["rule"]: x["severity"] for x in items},
+                             {"TIME_AMPM": level, "PLACEHOLDER_LEFT": "warning"})
+        for name in ("SKILL.md", "references/analysis-playbook.md", "references/gonmun-rules.md"):
+            guide = (Path(SCRIPTS).parent / name).read_text(encoding="utf-8")
+            self.assertIn("PLACEHOLDER_LEFT", guide)
+            self.assertIn("--strict", guide)
+
+    def test_discovery_guidance(self):
+        guide = (Path(SCRIPTS).parent / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("-mmin", guide)
+        self.assertNotIn("find / ", guide)
+        self.assertIn("/mnt/user-data/uploads", guide)
+        self.assertIn("find .", guide)
+
+    def test_reader_json_and_limit_guidance(self):
+        root = Path(SCRIPTS).parent
+        guide = (root / "SKILL.md").read_text(encoding="utf-8")
+        playbook = (root / "references/analysis-playbook.md").read_text(encoding="utf-8")
+        self.assertRegex(guide, r"META-INF/manifest\.xml.*1 MiB")
+        for path in Path(SCRIPTS).glob("*.py"):
+            codes = re.findall(r'(?:HwpxError|UsageError|fail)\(\s*"([a-z_]+)"', path.read_text(encoding="utf-8"))
+            for code in set(codes):
+                self.assertIn(f"`{code}`", guide)
+        for key in ("other_textboxes", "nested_tables", "other_tables", "merged_cells", "--start-char"):
+            self.assertIn(key, guide)
+            self.assertIn(key, playbook)
+        for limit in (hwpx_core.MAX_XML_TAGS, hwpx_core.MAX_TOTAL_XML_TAGS, hwpx_core.MAX_GRID_CELLS,
+                      hwpx_core.MAX_FILL_CHARS):
+            self.assertIn(f"{limit:,}", guide)
+        for limit in (hwpx_preview.MAX_IMAGE_BYTES, hwpx_preview.MAX_TOTAL_IMAGE_BYTES,
+                      hwpx_preview.MAX_REPEAT_BYTES, hwpx_preview.MAX_HTML_BYTES):
+            self.assertIn(f"{limit // (1024 * 1024)} MiB", guide)
+
+
 class Fixtures(unittest.TestCase):
     """jkf87/hwpx-skill(MIT)의 실제 한컴 문서 샘플."""
 
@@ -354,6 +930,8 @@ class Fixtures(unittest.TestCase):
         }
         for name, (secs, tbls, tbs, imgs) in expect.items():
             d = self.docs[name]
+            self.assertEqual(d.declared_sections, secs, name)
+            self.assertEqual(d.warnings, [], name)
             self.assertEqual((len(d.sections), len(d.tables), len(d.textboxes), len(d.images)),
                              (secs, tbls, tbs, imgs), name)
 

@@ -22,6 +22,8 @@ from hwpx_core import (
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024          # 그림 하나
 MAX_TOTAL_IMAGE_BYTES = 25 * 1024 * 1024   # 미리보기에 넣는 그림 합계
+MAX_REPEAT_BYTES = 4 * 1024 * 1024         # 머리말·꼬리말 추가 복제분
+MAX_HTML_BYTES = 40 * 1024 * 1024          # 완성 HTML(UTF-8)
 _IMAGE_TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
                 "bmp": "image/bmp", "webp": "image/webp"}
 _SHAPES = {"rect", "ellipse", "polygon", "arc", "curve", "connectLine", "line", "container", "textart"}
@@ -37,6 +39,11 @@ _BORDER = {"SOLID": "solid", "DASH": "dashed", "DOT": "dotted", "DASH_DOT": "das
 def pt(hwpunit) -> str:
     """HWPUNIT(1/7200 inch) → pt 문자열. 7200/72 = 100이므로 100으로 나눈다."""
     return f"{to_int(hwpunit) / 100:.2f}pt"
+
+
+def _check_size(size):
+    if size > MAX_HTML_BYTES:
+        raise HwpxError("too_large", "미리보기 HTML 크기가 안전 한도를 넘습니다. --no-images로 다시 시도해 주세요.")
 
 
 def esc(text: str) -> str:
@@ -63,8 +70,10 @@ def _border_css(el) -> str:
     if kind == "NONE":
         return "none"
     style = _BORDER.get(kind, "solid")
-    m = re.match(r"([\d.]+)\s*mm", el.get("width", "0.1 mm"))
-    px = float(m.group(1)) * 96 / 25.4 if m else 1
+    m = re.fullmatch(r"([0-9]{1,3}(?:\.[0-9]{1,8})?)\s*mm", el.get("width", "0.1 mm").strip())
+    if not m:
+        raise HwpxError("invalid_number", "표 테두리 너비가 올바른 mm 단위 숫자가 아닙니다.")
+    px = float(m.group(1)) * 96 / 25.4
     px = max(3 if style == "double" else 1, round(px))
     color = safe_color(el.get("color", "")) or "#000000"
     return f"{px}px {style} {color}"
@@ -202,9 +211,27 @@ class _Renderer:
         self.image_bytes = 0
         self.bin = {b["id"]: b for b in doc.bin_items}
         self.stats = {"pages": 0, "tables": 0, "images": 0, "images_skipped": 0, "textboxes": 0}
+        self.stats["warnings"] = list(doc.warnings)
+        self.html_bytes = 0
+        self.text_bytes = 0
+        self.repeat_bytes = 0
+        self.note_counts = {"각주": 0, "미주": 0}
         self.notes: List[str] = []
         self.header_html = ""
         self.footer_html = ""
+
+    def escape(self, text):
+        # 긴 문단 하나가 여러 글자 조각으로 나뉘어 있어도 합치기 전에 검사한다.
+        _check_size(self.text_bytes + len(text))
+        self.text_bytes += (len(text.encode("utf-8")) + 4 * text.count("&") + 3 * (text.count("<") + text.count(">"))
+                            + 5 * (text.count('"') + text.count("'")))
+        _check_size(self.text_bytes)
+        return esc(text)
+
+    def account(self, fragment):
+        self.html_bytes += len(fragment.encode("utf-8"))
+        _check_size(self.html_bytes)
+        return fragment
 
     # 문단 --------------------------------------------------------------
     def paragraphs(self, parent) -> str:
@@ -248,11 +275,11 @@ class _Renderer:
         if name == "tbl":
             return self.table(el)
         if name == "pic":
-            return self.picture(el)
+            return self.picture(el) + self.caption(el)
         if name == "equation":
             script = first_desc(el, "script")
             text = "".join(script.itertext()).strip() if script is not None else ""
-            return f'<span class="eq" title="수식">{esc(text)}</span>'
+            return f'<span class="eq" title="수식">{self.escape(text)}</span>'
         if name == "ctrl":
             return "".join(self.control(c) for c in el)
         if name in _SHAPES:
@@ -262,7 +289,7 @@ class _Renderer:
         return "".join(self.inline(c) for c in el)
 
     def text(self, t) -> str:
-        parts = [esc(t.text or "")]
+        parts = [self.escape(t.text or "")]
         for c in t:
             tag = local(c.tag)
             if tag == "tab":
@@ -273,27 +300,39 @@ class _Renderer:
                 parts.append("&nbsp;")
             elif tag == "hyphen":
                 parts.append("-")
-            parts.append(esc(c.tail or ""))
+            parts.append(self.escape(c.tail or ""))
         return "".join(parts)
 
     def control(self, c) -> str:
         name = local(c.tag)
         if name in ("header", "footer"):
             sub = first_child(c, "subList")
-            content = self.paragraphs(sub) if sub is not None else ""
-            if name == "header" and not self.header_html:
-                self.header_html = content
-            elif name == "footer" and not self.footer_html:
-                self.footer_html = content
+            if (name == "header" and not self.header_html) or (name == "footer" and not self.footer_html):
+                before = self.image_bytes
+                content = self.paragraphs(sub) if sub is not None else ""
+                self.hf_image_bytes += self.image_bytes - before
+                if name == "header":
+                    self.header_html = content
+                else:
+                    self.footer_html = content
             return ""
         if name in ("footNote", "endNote"):
             kind = "각주" if name == "footNote" else "미주"
-            number = len(self.notes) + 1
+            self.note_counts[kind] += 1
+            number = self.note_counts[kind]
             sub = first_child(c, "subList")
             content = self.paragraphs(sub) if sub is not None else ""
             self.notes.append(f'<div class="note"><b>{kind} {number})</b> {content}</div>')
             return f'<sup class="noteref">{number})</sup>'
         return ""
+
+    def caption(self, el) -> str:
+        cap = first_child(el, "caption")
+        sub = first_child(cap, "subList") if cap is not None else None
+        if sub is None:
+            return ""
+        tag = "caption" if local(el.tag) == "tbl" else "div"
+        return f'<{tag} class="caption">{self.paragraphs(sub)}</{tag}>'
 
     def shape(self, el) -> str:
         out = []
@@ -308,7 +347,7 @@ class _Renderer:
                 out.append(f'<div class="textbox" style="{width}">{inner}</div>')
             elif cname in _SHAPES or cname in ("pic", "tbl", "equation"):
                 out.append(self.inline(c))
-        return "".join(out)
+        return "".join(out) + self.caption(el)
 
     # 그림 ----------------------------------------------------------------
     def picture(self, el) -> str:
@@ -324,9 +363,9 @@ class _Renderer:
         uri = self._image_uri(item) if (item and self.images) else None
         if uri:
             self.stats["images"] += 1
-            return f'<img class="pic" style="{size}" src="{uri}" alt="그림 {esc(ref)}">'
+            return f'<img class="pic" style="{size}" src="{uri}" alt="그림 {self.escape(ref)}">'
         self.stats["images_skipped"] += 1
-        label = esc(f"그림 {ref}" if ref else "그림")
+        label = self.escape(f"그림 {ref}" if ref else "그림")
         return f'<span class="pic missing" style="{size}">{label}</span>'
 
     def _image_uri(self, item: dict) -> Optional[str]:
@@ -338,10 +377,7 @@ class _Renderer:
         size = self.pkg.infos[href].file_size
         if size > MAX_IMAGE_BYTES or self.image_bytes + size > MAX_TOTAL_IMAGE_BYTES:
             return None
-        try:
-            data = self.pkg.read_bytes(href, limit=MAX_IMAGE_BYTES)
-        except HwpxError:
-            return None
+        data = self.pkg.read_bytes(href, limit=MAX_IMAGE_BYTES)
         self.image_bytes += len(data)
         return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
@@ -363,6 +399,7 @@ class _Renderer:
                 css.append("margin-left:auto")
             elif pos is not None and to_int(pos.get("horzOffset")) > 0:
                 css.append(f"margin-left:{pt(pos.get('horzOffset'))}")
+        caption = self.caption(tbl)
         rows = []
         for tr in children(tbl, "tr"):
             cells = []
@@ -388,11 +425,13 @@ class _Renderer:
                 cells.append(f'<td{attrs} style="{";".join(cell_css)}">{inner}</td>')
             rows.append(f"<tr>{''.join(cells)}</tr>")
         return (f'<table class="tbl" data-table="{number}" style="{";".join(css)}">'
-                f'{"".join(rows)}</table>')
+                f'{caption}{"".join(rows)}</table>')
 
     # 섹션 ----------------------------------------------------------------
     def section(self, root, sec_pr) -> List[str]:
-        """섹션 하나를 쪽 단위 HTML 목록으로."""
+        """섹션 하나를 쪽별로 나눈 HTML 조각 목록으로."""
+        self.header_html = self.footer_html = ""
+        self.hf_image_bytes = 0
         page_css = self._page_css(sec_pr)
         pages: List[List[str]] = [[]]
         for p in root:
@@ -400,17 +439,39 @@ class _Renderer:
                 continue
             if p.get("pageBreak") == "1" and pages[-1]:
                 pages.append([])
-            pages[-1].append(self.paragraph(p))
+            pages[-1].append(self.account(self.paragraph(p)))
         if self.notes:
-            pages[-1].append('<div class="notes">' + "".join(self.notes) + "</div>")
+            pages[-1].append(self.account('<div class="notes">' + "".join(self.notes) + "</div>"))
             self.notes = []
+
+        # 본문과 같은 조각을 참조한 채 합계만 먼저 계산한다. 쪽마다 긴 문자열을 다시 만들지 않는다.
+        head = f'<div class="hf head">{self.header_html}</div>' if self.header_html else ""
+        foot = f'<div class="hf foot">{self.footer_html}</div>' if self.footer_html else ""
+        prev = self.html_bytes
+        self.account(head)
+        self.account(foot)
+        extra = (self.html_bytes - prev) * (len(pages) - 1)
+        images = self.hf_image_bytes * (len(pages) - 1)
+        repeat = (self.repeat_bytes + extra <= MAX_REPEAT_BYTES and
+                  self.image_bytes + images <= MAX_TOTAL_IMAGE_BYTES and
+                  self.html_bytes + extra <= MAX_HTML_BYTES)
+        if repeat:
+            self.html_bytes += extra
+            self.repeat_bytes += extra
+            self.image_bytes += images
+        else:
+            self.stats["warnings"].append(
+                f'{self.stats["pages"] + 1}쪽부터 시작하는 섹션은 용량 제한으로 머리말·꼬리말을 첫 쪽에만 표시했습니다.')
         out = []
-        for body in pages:
+        for i, body in enumerate(pages):
             self.stats["pages"] += 1
-            head = f'<div class="hf head">{self.header_html}</div>' if self.header_html else ""
-            foot = f'<div class="hf foot">{self.footer_html}</div>' if self.footer_html else ""
-            out.append(f'<section class="page" style="{page_css}">{head}{"".join(body)}{foot}'
-                       f'<div class="pno">{self.stats["pages"]}</div></section>')
+            out.append(self.account(f'<section class="page" style="{page_css}">'))
+            if not i or repeat:
+                out.append(head)
+            out.extend(body)
+            if not i or repeat:
+                out.append(foot)
+            out.append(self.account(f'<div class="pno">{self.stats["pages"]}</div></section>\n'))
         return out
 
     @staticmethod
@@ -463,33 +524,43 @@ body{margin:0;min-height:100vh;display:flex;flex-direction:column;background:#e8
 
 def render(path: str, images: bool = True) -> tuple:
     """(html 문자열, 통계 dict)를 돌려준다. 읽기 실패는 HwpxError."""
-    doc = load(path)
+    return render_document(load(path), images)
+
+
+def render_document(doc: Document, images: bool) -> tuple:
+    """CLI에서는 이미 해석한 문서를 재사용한다."""
+    path = doc.path
     pkg = Package(path)
     try:
         header = pkg.read_xml("Contents/header.xml") if pkg.has("Contents/header.xml") else None
-    except HwpxError:
+    except HwpxError as exc:
+        if exc.code != "broken_xml":
+            raise
         header = None   # 서식 정보가 깨져도 기본 서식으로 그린다(load()는 경고만 남김)
     renderer = _Renderer(doc, pkg, _Styles(header), images)
     pages: List[str] = []
-    for name in pkg.section_names():
-        root = pkg.read_xml(name)
+    for section in doc.sections:
+        root = pkg.read_xml(section["name"])
         sec_pr = first_desc(root, "secPr")
         pages.extend(renderer.section(root, sec_pr))
     title = meaningful_title(doc.meta.get("title", "")) or os.path.splitext(os.path.basename(path))[0]
     st = renderer.stats
-    # 위: 문서 제목만 있는 얇은 제목줄. 아래: 편집기 상태줄(개수 + 근사치 안내). 경로·파일명은 화면에 넣지 않는다.
+    # 제목이 없으면 파일명을 쓰되 경로·확장자는 표시하지 않는다.
+    title = renderer.escape(title)
     counts = (f"쪽 나눔 기준 {st['pages']}쪽 · 표 {st['tables']} · 그림 {st['images']}"
               + (f" (표시 못 한 그림 {st['images_skipped']})" if st["images_skipped"] else ""))
-    top = f'<header class="top"><span class="doc">{esc(title)}</span><span class="tag">미리보기</span></header>'
+    top = f'<header class="top"><span class="doc">{title}</span><span class="tag">미리보기</span></header>'
     status = (f'<footer class="status"><span>{counts}</span>'
               "<span>근사치 · 최종 모양은 한컴오피스에서 확인</span></footer>")
-    page_html = "\n".join(pages)
-    doc_html = (
+    prefix = (
         "<!DOCTYPE html>\n<html lang=\"ko\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\">"
-        f"<title>{esc(title)} - 미리보기</title><style>{_CSS}</style></head>"
-        f"<body>{top}\n{page_html}\n{status}</body></html>\n"
+        f"<title>{title} - 미리보기</title><style>{_CSS}</style></head>"
+        f"<body>{top}\n"
     )
-    st["html_bytes"] = len(doc_html.encode("utf-8"))
-    return doc_html, st
+    pages.insert(0, renderer.account(prefix))
+    pages.append(renderer.account(f"{status}</body></html>\n"))
+    st["html_bytes"] = renderer.html_bytes
+    st["image_bytes"] = renderer.image_bytes
+    return "".join(pages), st
