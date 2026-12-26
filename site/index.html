@@ -186,8 +186,8 @@
   @media (max-width: 640px) { nav.links a:not(.gh):not(.home) { display: none; } }
 
   /* 첫 화면 */
-  .hero { padding: 72px 0 56px; display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 48px; align-items: center; }
-  @media (max-width: 860px) { .hero { grid-template-columns: 1fr; padding-top: 48px; } .doc { display: none; } }
+  .hero { padding: 72px 24px 56px; display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 48px; align-items: center; }
+  @media (max-width: 860px) { .hero { grid-template-columns: 1fr; padding-top: 48px; } .doc { width: 100%; max-width: 400px; margin: 0 auto 14px; } .doc .stamp { right: -6px; } }
   .eyebrow { display: inline-block; font-size: 14px; font-weight: 600; color: var(--blue); background: var(--blue-soft); padding: 4px 12px; border-radius: 999px; margin-bottom: 18px; }
   h1 { font-size: clamp(32px, 5vw, 48px); line-height: 1.22; letter-spacing: -0.03em; margin: 0 0 18px; font-weight: 800; }
   h1 em { font-style: normal; color: var(--blue); }
@@ -209,6 +209,18 @@
   .doc .fill { color: var(--blue); font-weight: 700; background: linear-gradient(transparent 62%, #dbe5ff 62%); }
   .doc .line { margin: 4px 0; color: var(--ink-2); }
   .doc .stamp { position: absolute; right: -14px; bottom: -14px; background: var(--ok); color: #fff; font-size: 13px; font-weight: 700; padding: 8px 12px; border-radius: 8px; transform: rotate(-3deg); border: 2px solid var(--card); }
+
+  /* 문서 그림의 움직임: 빈 양식이 채워지고 저장 도장이 찍힌다. 스크립트가 .live 를 붙였을 때만 적용된다 */
+  .doc.live .fill { background-repeat: no-repeat; background-size: 0% 100%; transition: background-size .4s cubic-bezier(.16,1,.3,1), color .15s, opacity .2s; }
+  .doc.live .fill.done { background-size: 100% 100%; }
+  .doc.live .fill.chk { color: var(--ink-3); display: inline-block; }
+  .doc.live .fill.chk.done { color: var(--blue); animation: tick .32s cubic-bezier(.16,1,.3,1); }
+  .doc .caret { display: inline-block; width: 2px; height: 1.1em; margin-left: 1px; vertical-align: -0.18em; background: var(--blue); animation: caret .9s steps(1) infinite; }
+  .doc.live .stamp { opacity: 0; transform: rotate(-3deg) scale(1.3); transition: opacity .2s, transform .2s; }
+  .doc.live .stamp.on { opacity: 1; transform: rotate(-3deg) scale(1); transition: opacity .18s, transform .5s cubic-bezier(.16,1,.3,1); }
+  .doc.live.clearing .fill { opacity: 0; }
+  @keyframes caret { 50% { opacity: 0; } }
+  @keyframes tick { from { transform: scale(1.5); } }
 
   section { padding: 64px 0; border-top: 1px solid var(--line); }
   h2 { font-size: clamp(25px, 3.4vw, 32px); letter-spacing: -0.02em; margin: 0 0 10px; line-height: 1.3; }
@@ -316,6 +328,92 @@
       <div class="line">&nbsp;&nbsp;ㅇ 일시: 2027. 1. 15.(금) 14:00</div>
       <div class="stamp">✓ 새 .hwpx로 저장</div>
     </div>
+    <script>
+      // 첫 화면 문서 그림: 빈 양식이 채워지는 과정을 되풀이해 보여 준다.
+      // 움직임 줄이기 설정이거나 스크립트가 없으면 다 채워진 그림이 그대로 보인다.
+      (() => {
+        const doc = document.querySelector('.doc');
+        if (!doc || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        const fills = [...doc.querySelectorAll('.fill')];
+        const texts = fills.map(f => f.textContent);
+        const stamp = doc.querySelector('.stamp');
+        const caret = document.createElement('span');
+        caret.className = 'caret';
+        const CHO = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
+
+        // 한글 한 글자가 입력되는 단계(ㅎ → 호 → 홍). 한글이 아니면 그대로 한 단계.
+        function strokes(ch) {
+          const c = ch.charCodeAt(0) - 0xAC00;
+          if (c < 0 || c > 11171) return [ch];
+          const cho = Math.floor(c / 588), jung = Math.floor((c % 588) / 28);
+          const out = [CHO[cho], String.fromCharCode(0xAC00 + cho * 588 + jung * 28)];
+          if (c % 28) out.push(ch);
+          return out;
+        }
+
+        // 화면에 보이는 동안만 시간이 흐른다(가려진 탭·스크롤로 벗어난 동안은 멈춤).
+        let seen = true;
+        new IntersectionObserver(e => { seen = e[0].isIntersecting; }).observe(doc);
+        const wait = ms => new Promise(done => {
+          let left = ms, last = performance.now();
+          requestAnimationFrame(function step(now) {
+            if (seen) left -= Math.min(now - last, 100);
+            last = now;
+            left <= 0 ? done() : requestAnimationFrame(step);
+          });
+        });
+
+        function blank() {
+          fills.forEach((f, i) => {
+            f.classList.remove('done');
+            f.textContent = texts[i] === '☑' ? '☐' : '\u200b';
+            f.classList.toggle('chk', texts[i] === '☑');
+          });
+          stamp.classList.remove('on');
+        }
+
+        async function play() {
+          for (let i = 0; i < fills.length; i++) {
+            const f = fills[i], text = texts[i];
+            if (text === '☑') {
+              await wait(350);
+              f.textContent = text;
+            } else {
+              const node = document.createTextNode('');
+              f.replaceChildren(node, caret);
+              await wait(260);
+              let typed = '';
+              for (const ch of text) {
+                for (const s of strokes(ch)) { node.data = typed + s; await wait(/[0-9-]/.test(ch) ? 55 : 85); }
+                typed += ch;
+              }
+              await wait(180);
+              caret.remove();
+            }
+            f.classList.add('done');
+            await wait(240);
+          }
+          await wait(300);
+          stamp.classList.add('on');
+        }
+
+        doc.classList.add('live');
+        blank();
+        (async () => {
+          await wait(600);
+          for (;;) {
+            await play();
+            await wait(6000);
+            doc.classList.add('clearing');
+            stamp.classList.remove('on');
+            await wait(260);
+            blank();
+            doc.classList.remove('clearing');
+            await wait(700);
+          }
+        })();
+      })();
+    </script>
   </div>
 
   <section id="install">
