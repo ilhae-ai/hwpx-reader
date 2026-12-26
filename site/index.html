@@ -183,7 +183,7 @@
   nav.links { display: flex; gap: 22px; font-size: 15px; }
   nav.links a { color: var(--ink-2); text-decoration: none; }
   nav.links a:hover { color: var(--blue); }
-  @media (max-width: 640px) { nav.links a:not(.gh) { display: none; } }
+  @media (max-width: 640px) { nav.links a:not(.gh):not(.home) { display: none; } }
 
   /* 첫 화면 */
   .hero { padding: 72px 0 56px; display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 48px; align-items: center; }
@@ -285,6 +285,7 @@
       <a href="#examples">질문 예시</a>
       <a href="#faq">자주 묻는 질문</a>
       <a class="gh" href="https://github.com/ilhae-ai/hwpx-reader">GitHub</a>
+      <a class="home" href="https://ilhae.ai">ilhae.ai</a>
     </nav>
   </div>
 </header>
