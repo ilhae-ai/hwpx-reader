@@ -216,7 +216,7 @@
   .doc.live .fill.chk { color: var(--ink-3); display: inline-block; }
   .doc.live .fill.chk.done { color: var(--blue); animation: tick .32s cubic-bezier(.16,1,.3,1); }
   .doc .caret { display: inline-block; width: 2px; height: 1.1em; margin-left: 1px; vertical-align: -0.18em; background: var(--blue); animation: caret .9s steps(1) infinite; }
-  .doc.live .stamp { opacity: 0; transform: rotate(-3deg) scale(1.3); transition: opacity .2s, transform .2s; }
+  .doc.live .stamp { transform-origin: 100% 100%; opacity: 0; transform: rotate(-3deg) scale(1.3); transition: opacity .2s, transform .2s; }
   .doc.live .stamp.on { opacity: 1; transform: rotate(-3deg) scale(1); transition: opacity .18s, transform .5s cubic-bezier(.16,1,.3,1); }
   .doc.live.clearing .fill { opacity: 0; }
   @keyframes caret { 50% { opacity: 0; } }
@@ -315,6 +315,7 @@
           GitHub에서 보기
         </a>
       </div>
+      <p class="note" style="margin-top:14px">최신 버전 <strong>v{{VERSION}}</strong> · <a href="https://github.com/ilhae-ai/hwpx-reader/releases/tag/v{{VERSION}}" target="_blank" rel="noopener">바뀐 점 보기</a></p>
     </div>
     <div class="doc" aria-hidden="true">
       <div class="t">참 가 신 청 서</div>
