@@ -13,7 +13,7 @@
 - claude.ai·Claude 앱: 설정 › 기능에서 코드 실행을 켠 뒤, 사용자 지정 › 스킬 › 스킬 업로드 → zip 선택
 - Claude Code·Codex (macOS·Linux): `curl -fsSL https://hwpx.ilhae.ai/skills/install-skills.sh | zsh`
 - Claude Code·Codex (Windows PowerShell): `irm https://hwpx.ilhae.ai/skills/install-skills.ps1 | iex`
-- 현재 버전: v{{VERSION}} ([변경 내용](https://github.com/ilhae-ai/hwpx-reader/releases))
+- 현재 버전: v{{VERSION}}, {{RELEASE_DATE}} 등록 ([변경 내용](https://github.com/ilhae-ai/hwpx-reader/releases))
 - 내려받기: [hwpx-reader.zip](https://hwpx.ilhae.ai/skills/hwpx-reader.zip), [hwpx-writer.zip](https://hwpx.ilhae.ai/skills/hwpx-writer.zip)
 
 ## 알아 둘 점
