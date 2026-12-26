@@ -477,6 +477,21 @@ class Preview(unittest.TestCase):
         self.assertIn('rowspan="', html_text)
         self.assertIn("data:image/", html_text)
 
+    def test_editor_like_frame(self):
+        """경고처럼 보이던 상단 띠 대신 제목줄·상태줄을 쓰고, 파일명·경로를 화면에 넣지 않는다."""
+        name = "bodojaryo-reference.hwpx"
+        html_text, st = hwpx_preview.render(fixture(name))
+        self.assertNotIn('class="bar"', html_text)
+        self.assertEqual(html_text.count('<header class="top">'), 1)
+        status = html_text[html_text.index('<footer class="status">'):]
+        self.assertIn("근사치", status)
+        self.assertIn(f"{st['pages']}쪽", status)
+        self.assertIn(f"표 {st['tables']}", status)
+        body = html_text[html_text.index("<body>"):]
+        self.assertNotIn(name, body)
+        self.assertNotIn(os.path.dirname(fixture(name)), html_text)
+        self.assertIn("--w:", html_text)
+
     def test_no_images_option(self):
         html_text, st = hwpx_preview.render(fixture("bodojaryo-reference.hwpx"), images=False)
         self.assertEqual(st["images"], 0)

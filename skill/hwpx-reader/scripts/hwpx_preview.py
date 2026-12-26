@@ -417,11 +417,11 @@ class _Renderer:
     def _page_css(sec_pr) -> str:
         page = first_child(sec_pr, "pagePr") if sec_pr is not None else None
         if page is None:
-            return "width:595pt;min-height:842pt;padding:56pt"
+            return "--w:595pt;width:595pt;min-height:842pt;padding:56pt"
         w, h = to_int(page.get("width"), 59528), to_int(page.get("height"), 84188)
         if page.get("landscape") == "NARROWLY" and w < h:
             w, h = h, w
-        css = [f"width:{pt(w)}", f"min-height:{pt(h)}"]
+        css = [f"--w:{pt(w)}", f"width:{pt(w)}", f"min-height:{pt(h)}"]   # --w: 화면 폭에 맞춘 자동 축소 계산용
         m = first_child(page, "margin")
         if m is not None:
             top = to_int(m.get("top")) + to_int(m.get("header"))
@@ -433,10 +433,15 @@ class _Renderer:
 
 _CSS = """
 *{box-sizing:border-box}
-body{margin:0;background:#e9e9ec;font-family:"Malgun Gothic","Apple SD Gothic Neo","Noto Sans KR",sans-serif;color:#000}
-.bar{position:sticky;top:0;z-index:2;background:#24324a;color:#fff;font-size:13px;padding:8px 14px;line-height:1.5}
-.bar b{font-weight:600}
-.page{position:relative;margin:18px auto;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);font-size:10pt;line-height:1.6}
+body{margin:0;min-height:100vh;display:flex;flex-direction:column;background:#e8eaed;font-family:"Malgun Gothic","Apple SD Gothic Neo","Noto Sans KR",sans-serif;color:#000}
+.top,.status{position:sticky;z-index:2;flex:none;display:flex;align-items:center;gap:8px;background:#f8f9fa;color:#5f6368;font-size:12px;line-height:1.4;padding:0 14px;white-space:nowrap}
+.top{top:0;height:36px;border-bottom:1px solid #dadce0}
+.top .doc{min-width:0;color:#202124;font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis}
+.top .tag{flex:none;border:1px solid #dadce0;border-radius:10px;padding:0 8px;font-size:11px;background:#fff}
+.status{bottom:0;margin-top:auto;height:26px;border-top:1px solid #dadce0;font-size:11px;justify-content:space-between}
+.status span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.page{position:relative;flex:none;margin:16px auto;background:#fff;box-shadow:0 0 0 1px rgba(60,64,67,.12),0 2px 8px rgba(60,64,67,.18);font-size:10pt;line-height:1.6}
+@supports (zoom:tan(atan2(1px,1px))){.page{zoom:min(1,tan(atan2(100vw - 32px,var(--w))))}}
 .p{margin:0;white-space:pre-wrap;word-break:keep-all;overflow-wrap:break-word}
 .tab{display:inline-block;width:2em}
 .tbl{border-collapse:collapse;display:inline-table;vertical-align:top;table-layout:auto;text-indent:0}
@@ -452,7 +457,7 @@ body{margin:0;background:#e9e9ec;font-family:"Malgun Gothic","Apple SD Gothic Ne
 .note .p{display:inline}
 .noteref{font-size:70%}
 .pno{position:absolute;right:12pt;bottom:6pt;color:#aaa;font-size:8pt}
-@media print{.bar{display:none}body{background:#fff}.page{box-shadow:none;margin:0}}
+@media print{.top,.status{display:none}body{background:#fff;display:block}.page{box-shadow:none;margin:0;zoom:1}}
 """
 
 
@@ -470,18 +475,21 @@ def render(path: str, images: bool = True) -> tuple:
         root = pkg.read_xml(name)
         sec_pr = first_desc(root, "secPr")
         pages.extend(renderer.section(root, sec_pr))
-    title = meaningful_title(doc.meta.get("title", "")) or os.path.basename(path)
+    title = meaningful_title(doc.meta.get("title", "")) or os.path.splitext(os.path.basename(path))[0]
     st = renderer.stats
-    note = (f"<b>미리보기(근사치)</b> · {esc(os.path.basename(path))} · {st['pages']}쪽 단위 · 표 {st['tables']} · "
-            f"그림 {st['images']}" + (f" (표시 못 한 그림 {st['images_skipped']})" if st["images_skipped"] else "")
-            + " · 자동 쪽 나눔·글꼴·떠 있는 개체 위치는 한컴오피스와 다를 수 있습니다.")
+    # 위: 문서 제목만 있는 얇은 제목줄. 아래: 편집기 상태줄(개수 + 근사치 안내). 경로·파일명은 화면에 넣지 않는다.
+    counts = (f"쪽 나눔 기준 {st['pages']}쪽 · 표 {st['tables']} · 그림 {st['images']}"
+              + (f" (표시 못 한 그림 {st['images_skipped']})" if st["images_skipped"] else ""))
+    top = f'<header class="top"><span class="doc">{esc(title)}</span><span class="tag">미리보기</span></header>'
+    status = (f'<footer class="status"><span>{counts}</span>'
+              "<span>근사치 · 최종 모양은 한컴오피스에서 확인</span></footer>")
     page_html = "\n".join(pages)
     doc_html = (
         "<!DOCTYPE html>\n<html lang=\"ko\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\">"
         f"<title>{esc(title)} - 미리보기</title><style>{_CSS}</style></head>"
-        f"<body><div class=\"bar\">{note}</div>\n{page_html}\n</body></html>\n"
+        f"<body>{top}\n{page_html}\n{status}</body></html>\n"
     )
     st["html_bytes"] = len(doc_html.encode("utf-8"))
     return doc_html, st
