@@ -389,6 +389,72 @@ class Review(unittest.TestCase):
         self.assertFalse((self.folder / "시험_표1.csv").exists())
         self.assertEqual(Path(self.path).read_bytes(), original)
 
+    def test_real_output_parent(self):
+        make_hwpx(self.path, [p("", self.one_cell("내용"))])
+        original = Path(self.path).read_bytes()
+        actual = self.folder / "실제 폴더"
+        (actual / "하위").mkdir(parents=True)
+        link = self.folder / "링크"
+        link.symlink_to(actual / "하위", target_is_directory=True)
+        for suffix in ("", "새 폴더"):
+            folder = link / ".." / suffix
+            expected = actual.resolve() / suffix
+            saved = self.result("preview", "-o", str(folder / "결과.html"))["file"]
+            self.assertEqual(Path(saved), expected / "결과.html")
+            self.assertTrue(os.path.samefile(saved, folder / "결과.html"))
+            csv_files = self.result("tables", "--csv-dir", str(folder))["csv_files"]
+            self.assertEqual(csv_files, [str(expected / "시험_표1.csv")])
+            self.assertTrue(os.path.samefile(csv_files[0], folder / "시험_표1.csv"))
+        self.assertFalse((self.folder / "새 폴더").exists())
+        os.link(self.path, actual / "원본")
+        target = str(link / ".." / "원본")
+        self.assertEqual(self.result("preview", "-o", target, status=1)["error"], "same_file")
+        self.assertEqual(self.result("tables", "--csv-dir", "", status=1)["error"], "bad_output")
+        self.assertEqual(Path(self.path).read_bytes(), original)
+
+    def test_preview_page_variants(self):
+        def margin(tag, page, text):
+            return self.ctrl(tag, p(text)).replace(f"<hp:{tag}>", f'<hp:{tag} applyPageType="{page}">')
+
+        new_page = p("다음").replace("<hp:p ", '<hp:p pageBreak="1" ')
+        for tag, other in (("header", "footer"), ("footer", "header")):
+            for pages in (0, 2):
+                with self.subTest(tag=tag, pages=pages):
+                    controls = (margin(tag, "EVEN", "짝수 둘째") + margin(tag, "ODD", "홀수 ○○")
+                                + margin(other, "BOTH", "공통"))
+                    make_hwpx(self.path, [p("본문", controls) + new_page * pages])
+                    html, stats = hwpx_preview.render(self.path)
+                    for value in ("짝수 둘째", "홀수 ○○", "홀수 쪽", "짝수 쪽"):
+                        self.assertEqual(html.count(value), 1)
+                        self.assertIn(value, html.split("</section>")[0])
+                    self.assertEqual(html.count("공통"), pages + 1)
+                    self.assertEqual(stats["html_bytes"], len(html.encode()))
+                    self.assertIn("default-src 'none'", html)
+                    self.assertNotIn("<script", html)
+
+    def test_preview_variant_budgets(self):
+        pic = '<hp:pic><hc:img binaryItemIDRef="a"/></hp:pic>'
+        controls = "".join(self.ctrl("header", p(page, pic)).replace(
+            "<hp:header>", f'<hp:header applyPageType="{page}">') for page in ("BOTH", "ODD", "EVEN"))
+        make_hwpx(self.path, [p("본문", controls) + p("다음").replace("<hp:p ", '<hp:p pageBreak="1" ')])
+
+        def picture(parts):
+            key = "Contents/content.hpf"
+            parts[key] = parts[key].replace(b"</opf:manifest>", b'<opf:item id="a" href="BinData/a.bmp"/></opf:manifest>')
+            parts["BinData/a.bmp"] = b"BM" * 50
+        self.parts(picture)
+        with mock.patch.object(hwpx_preview, "MAX_REPEAT_BYTES", 0):
+            html, stats = hwpx_preview.render(self.path)
+            self.assertEqual((html.count("data:image/"), stats["image_bytes"]), (3, 300))
+            self.assertEqual(stats["html_bytes"], len(html.encode()))
+            self.assertFalse(stats["warnings"])
+        with mock.patch.object(hwpx_preview, "MAX_TOTAL_IMAGE_BYTES", 200):
+            html, stats = hwpx_preview.render(self.path)
+            self.assertEqual((html.count("data:image/"), stats["image_bytes"]), (2, 200))
+            self.assertEqual(stats["images_skipped"], 1)
+        with mock.patch.object(hwpx_preview, "MAX_HTML_BYTES", len(html.encode()) - 1):
+            self.assertEqual(self.result("preview", "-o", self.out, status=2)["error"], "too_large")
+
     def test_preview_budgets(self):
         pic = '<hp:pic><hc:img binaryItemIDRef="a"/></hp:pic>'
         first = p("본문", self.ctrl("header", p("", pic)) + self.ctrl("footer", p("꼬리말")))
@@ -665,6 +731,128 @@ class Review(unittest.TestCase):
         self.assertEqual([item["label"] for item in data["empty_cells"]], ["성명", "성명"])
         self.assertEqual(data["summary"]["placeholders"], {"체크박스": 3})
 
+    def test_date_v150_structure_spans(self):
+        # c95685a의 structure가 문맥을 만들 때 쓴 실제 범위.
+        cases = [
+            ("납부기한      년    3월    일", ["      년    3월"]),
+            ("2026년    월    일", ["년    월    일"]),
+            ("정산월    년    월", ["    년    월"]),
+            ("    년    월    일", ["    년    월"]),
+            ("20  년  월  일", ["년  월  일"]),
+            ("    년 월  일", ["    년 월"]),
+            ("검토    년    12 월    일", ["    년    12 월"]),
+            ("기한　　년　　월　　일", ["　　년　　월"]),
+            ("납기    년  3월  일 / 2026년    월    일", ["    년  3월", "년    월    일"]),
+            ("2026.  .  .2027.  .  . / 20　　.　　.　　.", []),
+            ("2026년 12월 6일 / 2026. 12. 6.", []),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                make_hwpx(self.path, [p(text)])
+                with mock.patch.object(hwpx_analyze, "snippet", side_effect=lambda t, a, b: t[a:b]):
+                    data = self.result("structure")
+                self.assertEqual([m["context"] for m in data["placeholders"] if m["kind"] == "날짜 빈칸"], expected)
+                self.assertEqual(data["summary"]["placeholders"].get("날짜 빈칸", 0), len(expected))
+
+    def test_date_v150_across_boundaries(self):
+        field = ('<hp:ctrl><hp:fieldBegin id="1" type="CLICK_HERE" name="월"/></hp:ctrl>'
+                 '<hp:t> </hp:t><hp:ctrl><hp:fieldEnd beginIDRef="1"/></hp:ctrl>')
+        for middle in ("<hp:t><hp:tab/></hp:t>", "<hp:t><hp:lineBreak/></hp:t>", field,
+                       "<hp:pic/><hp:t> </hp:t>", self.one_cell("본문") + "<hp:t> </hp:t>"):
+            with self.subTest(middle=middle):
+                make_hwpx(self.path, [p("", "<hp:t>신청    년</hp:t>" + middle + "<hp:t>월    일</hp:t>")])
+                data = self.result("structure")
+                self.assertEqual(data["placeholders"], [{"kind": "날짜 빈칸", "where": "본문", "context": "신청    년 월    일"}])
+
+    def test_date_v150_caption_once(self):
+        cap = "<hp:caption><hp:subList>" + p("작성일    년    월    일") + "</hp:subList></hp:caption>"
+        make_hwpx(self.path, [p("", "<hp:pic>" + cap + "</hp:pic>") + p("", "<hp:rect>" + cap + "</hp:rect>")])
+        marks = self.result("structure")["placeholders"]
+        self.assertEqual([(m["kind"], m["where"]) for m in marks], [("날짜 빈칸", "본문")] * 2)
+
+    def test_placeholder_displayed_hyphen(self):
+        for sign in ("□", "■"):
+            for space in (" ", "<hp:fwSpace/>", "<hp:nbSpace/>", "<hp:tab/>"):
+                with self.subTest(sign=sign, space=space):
+                    line = space + sign + " 예 □ 아니오"
+                    make_hwpx(self.path, [p("<hp:hyphen/>" + line + "<hp:lineBreak/>" + line)])
+                    marks = self.result("structure")["placeholders"]
+                    self.assertEqual([m["kind"] for m in marks], ["체크박스"] * 3)
+                    self.assertIn("-", marks[0]["context"])
+
+        make_hwpx(self.path, [p("(  )<hp:hyphen/>○○")])
+        self.assertEqual([m["kind"] for m in self.result("structure")["placeholders"]], ["자리표시(○○)", "괄호 빈칸"])
+
+    def test_placeholder_v150_at_control(self):
+        for tag in ("bookmark", "autoNum", "newNum", "footNote"):
+            ctrl = f"<hp:ctrl><hp:{tag}/></hp:ctrl>"
+            make_hwpx(self.path, [p("○", "<hp:t>○</hp:t>" + ctrl) + p("○○", "<hp:t>○○</hp:t>" + ctrl)])
+            self.assertEqual([m["context"] for m in self.result("structure")["placeholders"]], ["○○", "○○○○"])
+
+    def test_placeholder_v150_bookmark_signatures(self):
+        book = '<hp:ctrl><hp:bookmark name="서명위치"/></hp:ctrl>'
+        for left, right, kind in (("신청인 (", "서명)", "서명·날인"), ("보호자 (", "인)", "서명·날인"),
+                                  ("담당자 (서", "명)", "서명·날인"), ("담당 (  ", "  )", "괄호 빈칸"),
+                                  ("대표자 （  ", "  ）", "괄호 빈칸")):
+            with self.subTest(left=left):
+                make_hwpx(self.path, [p(right, "<hp:t>" + left + "</hp:t>" + book)])
+                self.assertEqual(self.result("structure")["placeholders"],
+                                 [{"kind": kind, "where": "본문", "context": left + right}])
+
+    def test_structure_date_limit_v150(self):
+        field = ('<hp:ctrl><hp:fieldBegin id="7" type="CLICK_HERE" name="대상"/></hp:ctrl>'
+                 '<hp:t>○○</hp:t><hp:ctrl><hp:fieldEnd beginIDRef="7"/></hp:ctrl>')
+        make_hwpx(self.path, [p("○○") * 198 + p("○○", field) + p("접수    년    월    일")])
+        self.assertEqual(self.result("structure")["placeholders"][-1]["kind"], "날짜 빈칸")
+        make_hwpx(self.path, [p("신청    년    월    일<hp:tab/>(  )<hp:tab/>○○")])
+        for n in range(4):
+            marks = self.result("structure", "--max-items", str(n))["placeholders"]
+            self.assertEqual([m["kind"] for m in marks], ["자리표시(○○)", "괄호 빈칸", "날짜 빈칸"][:n])
+
+    def test_placeholder_inline_spaces(self):
+        for space in ("<hp:fwSpace/>", "<hp:nbSpace/>"):
+            with self.subTest(space=space):
+                body = ("기한    년{0}월 / 납부    년  3{0}월    일 / ( {0}) / ({0}인) / ○○{0}○○").format(space)
+                make_hwpx(self.path, [p(body) + p("", self.one_cell(body))])
+                data = self.result("structure")
+                self.assertEqual(data["summary"]["placeholders"],
+                                 {"날짜 빈칸": 4, "괄호 빈칸": 2, "서명·날인": 2, "자리표시(○○)": 4})
+                self.assertEqual([m["where"] for m in data["placeholders"] if m["kind"] == "날짜 빈칸"],
+                                 ["본문", "본문", "표 1 (1,1)", "표 1 (1,1)"])
+
+    def test_placeholder_v150_boundaries(self):
+        begin = '<hp:ctrl><hp:fieldBegin type="CLICK_HERE" id="1" name="성명"/></hp:ctrl>'
+        end = '<hp:ctrl><hp:fieldEnd beginIDRef="1"/></hp:ctrl>'
+        adjacent = end + begin.replace('"1"', '"2"').replace("성명", "소속")
+        for sep in (adjacent, self.one_cell("가"), self.box("내용"), "<hp:pic/>", "<hp:ctrl><hp:bookmark/></hp:ctrl>"):
+            with self.subTest(sep=sep):
+                inner = "<hp:t>신청인 ○○</hp:t>" + sep + "<hp:t>○○</hp:t>"
+                if sep == adjacent:
+                    inner = begin + inner + end.replace('"1"', '"2"')
+                make_hwpx(self.path, [p("", inner)])
+                data = self.result("structure")
+                self.assertEqual(data["summary"]["placeholders"], {"자리표시(○○)": 1})
+                self.assertEqual(data["placeholders"][0]["context"], "신청인 ○○○○")
+        mark = "<hp:t>○○</hp:t>"
+        make_hwpx(self.path, [p("", mark + begin + mark + end + mark)])
+        self.assertEqual(self.result("structure")["summary"]["placeholders"], {"자리표시(○○)": 1})
+        for sep in ("<hp:tab/>", "<hp:lineBreak/>", "\n", "\t"):
+            with self.subTest(sep=sep):
+                make_hwpx(self.path, [p("○○" + sep + "○○" + sep + "○○") + p("(  " + sep + "  )")])
+                self.assertEqual(self.result("structure")["summary"]["placeholders"], {"자리표시(○○)": 3, "괄호 빈칸": 1})
+                make_hwpx(self.path, [p("(  )" + sep + "○○")])
+                marks = self.result("structure")["placeholders"]
+                self.assertEqual([m["kind"] for m in marks], ["자리표시(○○)", "괄호 빈칸"])
+
+    def test_placeholder_v150_runs_and_objects(self):
+        hidden = self.ctrl("hiddenComment", p("○○"))
+        mixed = "<hp:t>○</hp:t>" + self.one_cell("○○") + "<hp:t>○</hp:t>"
+        styled = '<hp:t>○</hp:t></hp:run><hp:run charPrIDRef="1"><hp:t>○</hp:t>'
+        make_hwpx(self.path, [p("", mixed) + p("", styled) + p("○", "<hp:t>○</hp:t>" + hidden)])
+        data = self.result("structure")
+        self.assertEqual(data["summary"]["placeholders"], {"자리표시(○○)": 4})
+        self.assertEqual([v["where"] for v in data["placeholders"]], ["본문", "표 1 (1,1)", "본문", "본문"])
+
     def notation(self, *lines):
         make_hwpx(self.path, [p("수신  각 학교장") + p("제목  안내") + "".join(p(t) for t in lines)])
         return self.result("check", "--strict")["summary"]["by_rule"]
@@ -728,6 +916,61 @@ class Review(unittest.TestCase):
         self.assertEqual(self.notation("10,000 원의 예산과 500 원의 할인 혜택  끝."), {rule: 2})
         self.assertNotIn(rule, self.notation("제2 원당초등학교, 3 원인, 4 원칙  끝."))
 
+    def test_won_v150_geometry_and_money(self):
+        rule = "MONEY_WON_SPACE"
+        for line in ("수학 4 원과 부채꼴", "수학 4 원과 직선의 위치 관계", "활동 2 원에 내접하는 삼각형",
+                     "활동 3 원을 그리는 방법", "문제 13 원에 외접한 사각형", "실습 105 원을 작도하시오."):
+            with self.subTest(line=line):
+                self.assertEqual(self.notation(line + "  끝."), {rule: 1})
+        self.assertNotIn(rule, self.notation("단원 4 원의 성질  끝."))
+        self.assertEqual(self.notation("할인액 5 원과 10 원을 합산", "참가비 500 원에 간식 포함  끝."), {rule: 3})
+        self.assertEqual(self.notation("교재비 2,000 원에 도형 교구 포함  끝."), {rule: 1})
+
+    def test_won_v150_payment_context(self):
+        rule = "MONEY_WON_SPACE"
+        self.notation("이용료 500 원을 그린카드로 결제하면 100원이 할인됩니다.",
+                      "건당 300 원을 그린카드 포인트로 지급합니다.",
+                      "보호자 부담금 500 원을 원의 계좌로 납부하여 주시기 바랍니다.  끝.")
+        for opts in ((), ("--strict",)):
+            hits = self.result("check", "--rule", rule, *opts)["findings"]
+            self.assertEqual([f["match"] for f in hits], ["500 원", "300 원", "500 원"])
+
+    def test_won_v150_compound_endings(self):
+        rule = "MONEY_WON_SPACE"
+        for suffix in ("입니다", "이었습니다", "임", "당", "뿐입니다"):
+            self.assertEqual(self.notation(f"보조금은 50,000 원{suffix}.  끝."), {rule: 1})
+        for suffix in ("이어야 합니다", "입니다만 일부 면제됩니다", "이에요", "이었습니다만", "이어야만",
+                       "이더라도", "이라서", "이었다", "이어서"):
+            with self.subTest(suffix=suffix):
+                self.assertNotIn(rule, self.notation(f"보조금은 50,000 원{suffix}.  끝."))
+                self.assertNotIn(rule, self.notation(f"보조금은 50,000원{suffix}.  끝."))
+        self.assertNotIn(rule, self.notation("4 원과목, 1 원예, 2 원인입니다.  끝."))
+
+    def test_won_v150_conditions_and_quotation(self):
+        rule = "MONEY_WON_SPACE"
+        for text in ("참가비가 10,000 원일 경우 면제",
+                     "수수료가 1,000 원인 경우에는 면제",
+                     "지원 한도는 50,000 원이라고 안내함",
+                     "지원액이 700 원일 경우에만 신청",
+                     "교재비는 300 원이라고 합니다.",
+                     "수수료가 1,000 원일 때 면제",
+                     "수당이 5,000 원인 때에 한함",
+                     "참가비는 2,000 원이었으나 변경",
+                     "참가비가 10,000 원이라면 면제",
+                     "지원 한도는 50,000 원이라는 점",
+                     "납부액이 1,000 원이어도 신청 가능",
+                     "참가비 500 원인 경우"):
+            with self.subTest(text=text):
+                self.assertNotIn(rule, self.notation(text + "  끝."))
+                self.assertNotIn(rule, self.notation(text.replace(" 원", "원") + "  끝."))
+        for text in ("수학 3 원일 때", "문제 2 원이었으나", "5,000 원인 때문에", "단위: 500 원인 때",
+                     "5,000 원인 조사", "제1 원인", "1,000 원일초등학교", "사고 2 원인별 집계",
+                     "문제 2 원이라면", "수학 3 원이라는 도형", "예제 4 원이어도", "단위: 100 원이라면",
+                     "1,000 원이라는말", "1,000 원이어도서", "단원 3 원일 경우", "문제 4 원인 경우",
+                     "수학 2 원이라고 부른다", "단위: 1,000 원인 경우"):
+            with self.subTest(text=text):
+                self.assertNotIn(rule, self.notation(text + "  끝."))
+
     @staticmethod
     def row_table(*rows):
         trs = "".join("<hp:tr>" + "".join(cell(r, c, v) for c, v in enumerate(row)) + "</hp:tr>"
@@ -752,6 +995,45 @@ class Review(unittest.TestCase):
                 data = self.result("check", "--rule", "END_MARK_MISSING")
                 self.assertTrue(data["looks_like_gonmun"])
                 self.assertEqual(data["summary"]["total"], expected)
+
+    def test_end_mark_v150_approval_table(self):
+        intro = p("수신  각급 학교장") + p("제목  운영 계획 안내") + p("붙임  운영 계획 1부.  끝.") + p("한국고등학교장")
+        for row in (["담당자", "김민지", "(서명)", "과장", "이윤호", "(서명)"],
+                    ["교사", "홍길동", "(인)", "교감", "박진희", "(인)"], ["주무관", "김민지", "2026. 12. 4."]):
+            with self.subTest(row=row):
+                make_hwpx(self.path, [intro + self.row_table(row)])
+                for args in ((), ("--strict",)):
+                    data = self.result("check", "--rule", "END_MARK_MISSING", *args)
+                    self.assertEqual(data["summary"]["total"], 0)
+
+    def test_end_mark_v150_trailers(self):
+        rule = "END_MARK_MISSING"
+        for line in ("사서 홍길동", "관장 (인)", "연구사 ○○○", "접수"):
+            with self.subTest(line=line):
+                self.assertIn(rule, self.notation("안내합니다.  끝.", line))
+        for line in ("주무관 이수", "교사 김하늘  전결 12/3", "교감 선우민지", "교장 홍길동  2026. 3. 4.",
+                     "전화 신청 기간  2026. 12. 1. ~ 12. 7.", "담당 업무  참가 신청서 취합 및 실적 보고",
+                     "수신자 선정 기준  관내 초등학교 중 신청 학교", "전화 상담 시간  09:00 ~ 17:00",
+                     "담당자 역할  서류 검토", "수신처 지정 절차  담당 부서 협의"):
+            with self.subTest(line=line):
+                self.assertNotIn(rule, self.notation("집결 장소  본관 복도 끝.", line, "시행 운영과-12"))
+                self.assertIn(rule, self.notation("안내합니다.", line, "시행 운영과-12"))
+
+    def test_end_mark_v150_job_tables(self):
+        intro = p("수신  각 학교장") + p("제목  안내") + p("집결 장소  본관 2층 복도 끝.")
+        for cells, expected in ((["사서", "공무직"], 1), (["사서", "임시직"], 1), (["연구사", "전일제"], 1),
+                                (["사서", "채용 일정"], 1), (["사서", "자격 기준"], 1),
+                                (["사서", "정규직", "2명", "자료 정리"], 1), (["연구사", "정규직", "1명"], 1),
+                                (["사서", "계약직"], 1), (["관장", "무기계약직"], 1), (["연구사", "기간제"], 1),
+                                (["교사", "정규직", "2명"], 0), (["주무관", "김하늘", "자료 정리"], 0),
+                                (["사서", "김하늘", "2명"], 1), (["사서", "김하늘", "자료 정리"], 1),
+                                (["사서", "김하늘", "관장", "홍길동"], 1),
+                                (["사서", "김하늘"], 1), (["관장", "(인)"], 1), (["주무관", "김하늘"], 0)):
+            with self.subTest(cells=cells):
+                make_hwpx(self.path, [intro + self.row_table(cells)])
+                for args in ((), ("--strict",)):
+                    data = self.result("check", "--rule", "END_MARK_MISSING", *args)
+                    self.assertEqual(data["summary"]["total"], expected)
 
     def test_end_mark_recipient_and_approval_lines(self):
         rule = "END_MARK_MISSING"

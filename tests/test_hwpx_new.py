@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(ROOT, "skill", "hwpx-reader", "scripts"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import hwpx_core  # noqa: E402
+import hwpx_fill  # noqa: E402
 import hwpx_new  # noqa: E402
 from test_hwpx_read import HEADER_XML, cell, make_hwpx, p, table  # noqa: E402
 
@@ -66,6 +67,578 @@ class BuiltinReport(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_table_v150_comments(self):
+        tpl = os.path.join(self.tmp.name, "설명.hwpx")
+
+        def note(label):
+            return ("<hp:ctrl><hp:hiddenComment><hp:subList>" + p(label + " &#65;")
+                    + "</hp:subList></hp:hiddenComment></hp:ctrl>")
+
+        def sample():
+            head = cell(0, 0, "{{@내역}}").replace("</hp:run>", note("뒤") + "</hp:run>")
+            body = cell(1, 0, "견본", inner="<hp:t/>" + note("앞")).replace(
+                "견본</hp:t>", "견본</hp:t>" + note("뒤"))
+            rows = "<hp:tr>" + head + "</hp:tr><hp:tr>" + body + "</hp:tr>"
+            return p("", table(2, 1, rows))
+
+        data = {"blocks": [{"style": "내역", "header": ["과목"], "rows": [["국어"], ["수학"]]}]}
+        make_hwpx(tpl, [sample()])
+        self.assertTrue(hwpx_new.make(tpl, data, self.out)["ok"])
+        with zipfile.ZipFile(self.out) as z:
+            xml = z.read("Contents/section0.xml").decode()
+            self.assertEqual(z.read("Preview/PrvText.txt").decode(), "과목\r\n국어\r\n수학")
+        self.assertIn(note("뒤") + "<hp:t>과목</hp:t>", xml)
+        for value in ("국어", "수학"):
+            self.assertIn(note("앞") + note("뒤") + "<hp:t>" + value + "</hp:t>", xml)
+        self.assertEqual(xml.count(note("뒤")), 3)
+
+    def test_table_comment_discard_guard(self):
+        tpl = os.path.join(self.tmp.name, "설명.hwpx")
+        data = {"blocks": [{"style": "내역", "header": ["과목"], "rows": [["국어"], ["수학"]]}]}
+        note = "<hp:ctrl><hp:hiddenComment><hp:subList>" + p("삭제 불가") + "</hp:subList></hp:hiddenComment></hp:ctrl>"
+        sample_plain = p("", table(2, 1, "<hp:tr>" + cell(0, 0, "{{@내역}}") +
+                                   "</hp:tr><hp:tr>" + cell(1, 0, "견본") + "</hp:tr>"))
+        for r in (0, 1):
+            for depth in (1, 2):
+                c = cell(r, 0, "{{@내역}}" if r == 0 else "견본")
+                extra = p("둘째") * (depth - 1) + p("", note)
+                make_hwpx(tpl, [sample_plain.replace(c, c.replace("</hp:subList>", extra + "</hp:subList>"))])
+                code, text = run_new("roles", tpl, "--format", "json")
+                self.assertEqual((code, json.loads(text)["error"]), (2, "bad_template"))
+                self.assertIn("내역", text)
+                with self.assertRaisesRegex(hwpx_core.HwpxError, "내역"):
+                    hwpx_new.make(tpl, data, self.out)
+                self.assertFalse(os.path.exists(self.out))
+
+    def test_table_v150_click_field_position(self):
+        tpl = os.path.join(self.tmp.name, "누름틀.hwpx")
+        data = {"blocks": [{"style": "표", "header": ["성명"], "rows": [["홍길동"]]}]}
+
+        def field(i, inner, tail=""):
+            return (f'<hp:run charPrIDRef="1"><hp:ctrl><hp:fieldBegin id="{i}" type="CLICK_HERE" '
+                    f'name="대상{i}" fieldid="627272811"/></hp:ctrl></hp:run>' + inner +
+                    f'<hp:run charPrIDRef="3"><hp:ctrl><hp:fieldEnd beginIDRef="{i}" fieldid="627272811"/>'
+                    f'</hp:ctrl>{tail}</hp:run>')
+
+        def sample(runs):
+            tc = cell(1, 0, "견본").replace(p("견본"), "<hp:p>" + runs + "</hp:p>")
+            rows = "<hp:tr>" + cell(0, 0, "{{@표}}") + "</hp:tr><hp:tr>" + tc + "</hp:tr>"
+            make_hwpx(tpl, [p("", table(2, 1, rows))])
+
+        def text(value, style=2):
+            return f'<hp:run charPrIDRef="{style}"><hp:t>{value}</hp:t></hp:run>'
+
+        # c95685a에서 선택된 조각과 필드 소속. 길이가 같으면 뒤쪽 조각이 선택된다.
+        tail = "<hp:t/>"
+        for runs, style, target in (
+                (field(7, text("   "), tail), 2, 7),
+                (field(7, text("<hp:nbSpace/> "), tail), 2, 7),
+                (field(7, text("<hp:fwSpace/>"), tail), 3, None),
+                (field(7, text("")), 2, 7),
+                (field(7, text("기존"), tail), 2, 7),
+                (field(7, ""), 1, 7),
+                (field(7, "", tail), 3, None),
+                (text("성명: ", 0) + field(7, text("성명을 입력하세요"), tail), 2, 7),
+                (text("번호", 0) + field(7, text(" " * 8), tail), 2, 7),
+                (field(7, "") + field(8, text("")), 2, 8),
+                (field(7, "") + field(8, text("실제 글자")), 2, 8),
+                (field(7, text(" "), tail) + field(8, text("    "), tail), 2, 8),
+                (field(7, text("예시"), tail) + field(8, text("담당자 이름을 입력하세요"), tail), 2, 8)):
+            with self.subTest(runs=runs):
+                sample(runs)
+                self.assertTrue(hwpx_new.make(tpl, data, self.out)["ok"])
+                with zipfile.ZipFile(self.out) as z:
+                    xml = z.read("Contents/section0.xml").decode()
+                self.assertEqual(xml.count("홍길동"), 1)
+                pos = xml.index("홍길동")
+                self.assertIn(f'charPrIDRef="{style}"', xml[xml.rindex("<hp:run ", 0, pos):pos])
+                fields = re.findall(r'<hp:fieldBegin [^>]*name="대상(\d+)".*?</hp:ctrl>(.*?)<hp:fieldEnd ', xml)
+                self.assertEqual([int(i) for i, body in fields if "홍길동" in body], [target] if target else [])
+                if target is None:
+                    self.assertLess(xml.index("<hp:fieldEnd "), xml.index("홍길동"))
+                ed = hwpx_fill.Editor(self.out, hwpx_core.load(self.out))
+                result, = hwpx_fill.apply_items(ed, [{"name": f"대상{target or 7}", "value": "김민지"}])
+                self.assertEqual(result.get("error"), "not_empty" if target else None)
+
+    def test_table_v150_leading_control_style(self):
+        tpl = os.path.join(self.tmp.name, "글자모양.hwpx")
+        for ctrl in ('<hp:bookmark name="앞"/>', '<hp:footNote><hp:subList>' + p("각주") + '</hp:subList></hp:footNote>',
+                     '<hp:hiddenComment><hp:subList>' + p("설명") + '</hp:subList></hp:hiddenComment>'):
+            with self.subTest(ctrl=ctrl):
+                runs = ('<hp:run charPrIDRef="0"><hp:ctrl>' + ctrl + '</hp:ctrl></hp:run>'
+                        '<hp:run charPrIDRef="0"><hp:t>예</hp:t></hp:run>'
+                        '<hp:run charPrIDRef="227"><hp:t>견본 내용</hp:t></hp:run>')
+                tc = cell(1, 0, "견본").replace(p("견본"), "<hp:p>" + runs + "</hp:p>")
+                rows = "<hp:tr>" + cell(0, 0, "{{@표}}") + "</hp:tr><hp:tr>" + tc + "</hp:tr>"
+                make_hwpx(tpl, [p("", table(2, 1, rows))])
+                hwpx_new.make(tpl, {"blocks": [{"style": "표", "rows": [["홍길동"]]}]}, self.out)
+                with zipfile.ZipFile(self.out) as z:
+                    xml = z.read("Contents/section0.xml").decode()
+                self.assertIn('<hp:run charPrIDRef="227"><hp:t>홍길동</hp:t></hp:run>', xml)
+
+    def test_table_v150_trailing_controls(self):
+        tpl = os.path.join(self.tmp.name, "순서.hwpx")
+        data = {"blocks": [{"style": "표", "header": ["지역"], "rows": [["서울"], ["인천"]]}]}
+        for tag in ("footNote", "endNote", "bookmark", "autoNum", "hiddenComment"):
+            if tag == "autoNum":
+                ctrl = '<hp:autoNum numType="PAGE" num="1"><hp:autoNumFormat type="DIGIT"/></hp:autoNum>'
+            elif tag == "bookmark":
+                ctrl = '<hp:bookmark name="항목"/>'
+            else:
+                ctrl = f"<hp:{tag}><hp:subList>" + p("안내") + f"</hp:subList></hp:{tag}>"
+            before = '<hp:ctrl><hp:bookmark name="앞"/></hp:ctrl>'
+            after = "<hp:ctrl>" + ctrl + "</hp:ctrl>"
+            head = cell(0, 0, "{{@표}}")
+            body = cell(1, 0, inner="<hp:t><hp:tab/></hp:t>" + before + "<hp:t>견본</hp:t>" + after)
+            rows = "<hp:tr>" + head + "</hp:tr><hp:tr>" + body + "</hp:tr>"
+            make_hwpx(tpl, [p("", table(2, 1, rows))])
+            self.assertTrue(hwpx_new.make(tpl, data, self.out)["ok"])
+            with zipfile.ZipFile(self.out) as z:
+                root = ET.fromstring(z.read("Contents/section0.xml"))
+            for tc, text in zip([e for e in root.iter() if hwpx_core.local(e.tag) == "tc"][1:], ("서울", "인천")):
+                run = next(e for e in tc.iter() if hwpx_core.local(e.tag) == "run")
+                self.assertEqual([hwpx_core.local(e.tag) for e in run], ["ctrl", "ctrl", "t"])
+                self.assertEqual((run[0][0].get("name"), hwpx_core.local(run[1][0].tag), run[2].text), ("앞", tag, text))
+
+    def test_raw_table_rows_and_spans(self):
+        data = {"blocks": [{"style": "표", "rows": [["A", "B"], ["C", "D"]]}]}
+        serialize = hwpx_new.Editor.serialize
+        for old, new in ((b"</hp:tr><hp:tr>", b""), (b"</hp:tbl>", b"<hp:tr/></hp:tbl>"),
+                         (b'rowSpan="1"', b'rowSpan="0"'), (b'colSpan="1"', b'colSpan="0"'),
+                         (b'colSpan="1"', b'colSpan="2"'), (b'rowSpan="1"', b'rowSpan="2"')):
+            def alter(ed, name):
+                raw = serialize(ed, name)
+                if b"<hp:t>A</hp:t>" not in raw:
+                    return raw
+                self.assertIn(old, raw)
+                return new.join(raw.rsplit(old, 1))
+
+            with mock.patch.object(hwpx_new.Editor, "serialize", alter), self.assertRaises(hwpx_core.HwpxError) as cm:
+                hwpx_new.make("보고서", data, self.out)
+            self.assertEqual(cm.exception.code, "save_failed")
+            self.assertFalse(os.path.exists(self.out))
+
+    def test_table_v150_nested_keys(self):
+        tpl = os.path.join(self.tmp.name, "주석.hwpx")
+        for tag in ("footNote", "endNote", "drawText"):
+            def nested(key):
+                area = f"<hp:{tag}><hp:subList>" + p("출처 " + key) + f"</hp:subList></hp:{tag}>"
+                if tag == "drawText":
+                    return "<hp:rect>" + area + "</hp:rect>"
+                return "<hp:ctrl>" + area + "</hp:ctrl>"
+            head = cell(0, 0, "{{@표}}", inner=nested("{{제목}}"))
+            body = cell(1, 0, "{{무시}}", inner=nested("{{기관}}")).replace(
+                "</hp:p></hp:subList><hp:cellAddr", "</hp:p>" + p("{{버림}}") + "</hp:subList><hp:cellAddr")
+            rows = "<hp:tr>" + head + "</hp:tr><hp:tr>" + body + "</hp:tr>"
+            make_hwpx(tpl, [p("", table(2, 1, rows))])
+            self.assertEqual(json.loads(run_new("roles", tpl, "--format", "json")[1])["roles"],
+                             [{"style": "표", "kind": "표", "keys": []}])
+            block = {"style": "표", "header": ["이름"], "rows": [["서울"], ["부산"]]}
+            for key, value in (("제목", "명칭"), ("기관", "인천"), ("기관", None), ("무시", "가"), ("버림", "나")):
+                report = hwpx_new.make(tpl, {"blocks": [dict(block, **{key: value})]}, self.out)
+                self.assertIsNone(report["saved"])
+                self.assertEqual(report["errors"][0]["error"], "bad_value")
+                self.assertIn(key, report["errors"][0]["message"])
+            report = hwpx_new.make(tpl, {"blocks": [block]}, self.out)
+            self.assertEqual(report["leftover_markers"], ["{{기관}}", "{{제목}}"])
+            with zipfile.ZipFile(self.out) as z:
+                xml = z.read("Contents/section0.xml").decode()
+            self.assertEqual(xml.count("출처 {{제목}}"), 1)
+            self.assertEqual(xml.count("출처 {{기관}}"), 2)
+            self.assertNotIn("{{무시}}", xml)
+            self.assertNotIn("{{버림}}", xml)
+
+    def test_table_note_split_marker(self):
+        tpl = os.path.join(self.tmp.name, "분리.hwpx")
+        for tag in ("footNote", "endNote", "drawText"):
+            for content in (p("{{기<hp:tab/>관}}"), p("{{기<hp:lineBreak/>관}}"), p("{{기") + p("관}}"),
+                            p("{{기</hp:t><hp:pic/><hp:t>관}}"),
+                            p('{{기</hp:t><hp:ctrl><hp:fieldBegin id="88" type="CLICK_HERE"/></hp:ctrl>'
+                              '<hp:t>관}}</hp:t><hp:ctrl><hp:fieldEnd beginIDRef="88"/></hp:ctrl><hp:t>')):
+                area = f"<hp:{tag}><hp:subList>" + content + f"</hp:subList></hp:{tag}>"
+                outer = "rect" if tag == "drawText" else "ctrl"
+                inner = f"<hp:{outer}>" + area + f"</hp:{outer}>"
+                rows = "<hp:tr>" + cell(0, 0, "{{@표}}") + "</hp:tr><hp:tr>" + cell(1, 0, inner=inner) + "</hp:tr>"
+                make_hwpx(tpl, [p("", table(2, 1, rows))])
+                self.assertEqual(json.loads(run_new("roles", tpl, "--format", "json")[1])["error"], "bad_template")
+                with self.assertRaises(hwpx_core.HwpxError) as cm:
+                    hwpx_new.make(tpl, {"blocks": [{"style": "표", "rows": [["가"]]}]}, self.out)
+                self.assertEqual(cm.exception.code, "bad_template")
+
+    def test_table_v150_reserved_keys_in_note(self):
+        tpl = os.path.join(self.tmp.name, "예약어.hwpx")
+        for key in ("rows", "header", "widths", "style", "text"):
+            marker = "{{" + key + "}}"
+            note = ("<hp:ctrl><hp:footNote><hp:subList>" + p("출처 {{기관명}} 비고 " + marker)
+                    + "</hp:subList></hp:footNote></hp:ctrl>")
+            rows = "<hp:tr>" + cell(0, 0, "{{@표}}") + "</hp:tr><hp:tr>" + cell(1, 0, inner=note) + "</hp:tr>"
+            make_hwpx(tpl, [p("", table(2, 1, rows))])
+            self.assertEqual(hwpx_new.Template(tpl).keys["표"], set())
+            block = {"style": "표", "header": ["부서"], "rows": [["총무과"]], "widths": [1]}
+            if key == "text":
+                block["text"] = "참고 사항"
+            report = hwpx_new.make(tpl, {"blocks": [block]}, self.out)
+            if key == "text":
+                self.assertEqual(report["errors"][0]["error"], "bad_value")
+            else:
+                self.assertEqual(report["leftover_markers"], [marker, "{{기관명}}"])
+            report = hwpx_new.make(tpl, {"blocks": [dict(block, 기관명="전주시")]}, self.out)
+            self.assertEqual(report["errors"][0]["error"], "bad_value")
+
+    def test_table_v150_unselected_cells(self):
+        tpl = os.path.join(self.tmp.name, "열.hwpx")
+        box = "<hp:rect><hp:drawText><hp:subList>" + p("출처 {{기관명}}") + "</hp:subList></hp:drawText></hp:rect>"
+        for r in (0, 1):
+            rows = "".join("<hp:tr>" + cell(i, 0, "{{@표}}" if i == 0 else "") +
+                           cell(i, 1, inner=box if i == r else "") + cell(i, 2) + "</hp:tr>" for i in (0, 1))
+            make_hwpx(tpl, [p("", table(2, 3, rows))])
+            for row in (["교육", 30], ["교육", "참여자", 30], ["교육", "<", 30]):
+                block = {"style": "표", "rows": [row], "기관명": "은하교육청"}
+                report = hwpx_new.make(tpl, {"blocks": [block]}, self.out)
+                self.assertEqual(report["errors"], [{"index": 1, "error": "bad_value",
+                                                     "message": "'표' 블록에서 쓰지 않는 키입니다(기관명)."}])
+                self.assertFalse(os.path.exists(self.out))
+
+    def test_table_note_marker_cost(self):
+        tpl = os.path.join(self.tmp.name, "비용.hwpx")
+        note = "<hp:ctrl><hp:footNote><hp:subList>" + p("{{기관}}") + "</hp:subList></hp:footNote></hp:ctrl>"
+        rows = "<hp:tr>" + cell(0, 0, "{{@표}}") + "</hp:tr><hp:tr>" + cell(1, 0, inner=note) + "</hp:tr>"
+        for outside in ("", "{{기관}}"):
+            make_hwpx(tpl, [p(outside, table(2, 1, rows))])
+            block = {"style": "표", "rows": [["서울"], ["부산"]]}
+            if outside:
+                block["기관"] = "&<>" * 100
+            builder = hwpx_new.Builder(hwpx_new.Template(tpl))
+            builder.plan(block)
+            hwpx_new.make(tpl, {"blocks": [block]}, self.out)
+            with zipfile.ZipFile(self.out) as z:
+                raw = z.read("Contents/section0.xml")
+            self.assertEqual((builder.size, builder.tags), (len(raw), raw.count(b"<")))
+            with mock.patch.object(hwpx_new, "MAX_XML_BYTES", len(raw)):
+                self.assertTrue(hwpx_new.make(tpl, {"blocks": [block]}, self.out)["ok"])
+
+    def test_table_v150_omitted_note_key(self):
+        tpl = os.path.join(self.tmp.name, "표시.hwpx")
+        note = "<hp:ctrl><hp:footNote><hp:subList>" + p("출처 {{기관}}") + "</hp:subList></hp:footNote></hp:ctrl>"
+        rows = "<hp:tr>" + cell(0, 0, "{{@표}}") + "</hp:tr><hp:tr>" + cell(1, 0, inner=note) + "</hp:tr>"
+        for outside in ("", "{{기관}}"):
+            make_hwpx(tpl, [p(outside, table(2, 1, rows))])
+            block = {"style": "표", "rows": [["가"], ["나"]]}
+            if outside:
+                block["기관"] = "본청"
+            hwpx_new.make(tpl, {"blocks": [block]}, self.out)
+            with zipfile.ZipFile(self.out) as z:
+                xml = z.read("Contents/section0.xml").decode()
+            self.assertEqual(xml.count("출처 {{기관}}"), 2)
+            self.assertEqual(xml.count("본청"), int(bool(outside)))
+
+    def test_cross_paragraph_fixed_markers(self):
+        tpl = os.path.join(self.tmp.name, "분리.hwpx")
+        for parts in (("기관 {{기관", "명}}"), ("{{부", "서", "명}}"), ("{", "{담당}}"), ("{{문서}", "}")):
+            split = "".join(p(t) for t in parts)
+            for body in (split, p("", "<hp:rect><hp:drawText><hp:subList>" + split +
+                                  "</hp:subList></hp:drawText></hp:rect>")):
+                make_hwpx(tpl, [body + p("{{@본문}}")])
+                code, text = run_new("roles", tpl, "--format", "json")
+                self.assertEqual((code, json.loads(text)["error"]), (2, "bad_template"))
+                self.assertIn("".join(parts).split()[-1], text)
+                with self.assertRaisesRegex(hwpx_core.HwpxError, "문단"):
+                    hwpx_new.make(tpl, {"blocks": [{"style": "본문"}]}, self.out)
+        rows = "<hp:tr>" + cell(0, 0, "{{가") + cell(0, 1, "나}}") + "</hp:tr>"
+        make_hwpx(tpl, [p("", table(1, 2, rows)) + p("{{@본문}}")])
+        self.assertEqual(hwpx_new.Template(tpl).fields, [])
+
+    def test_adjacent_marker_crlf_cost(self):
+        tpl = os.path.join(self.tmp.name, "연속.hwpx")
+        keys = "{{첫}}{{둘}}" * 12
+        make_hwpx(tpl, [p("보고서") + p("{{@본문}}" + keys), p(keys)])
+        expected = None
+        for a, b in (("가\n", "나"), ("가\r", "\n나")):
+            values = {"첫": a, "둘": b}
+            data = {"fields": values, "blocks": [dict(values, style="본문", text="시작")] * 8}
+            if expected is None:
+                self.assertTrue(hwpx_new.make(tpl, data, self.out)["ok"])
+                with zipfile.ZipFile(self.out) as z:
+                    expected = [z.read(f"Contents/section{i}.xml") for i in range(2)]
+            with mock.patch.object(hwpx_new, "MAX_XML_TAGS", expected[0].count(b"<")), mock.patch.object(
+                    hwpx_new, "MAX_XML_BYTES", len(expected[0])):
+                self.assertTrue(hwpx_new.make(tpl, data, self.out)["ok"])
+            with zipfile.ZipFile(self.out) as z:
+                self.assertEqual([z.read(f"Contents/section{i}.xml") for i in range(2)], expected)
+            self.assertEqual(expected[0].count(b":lineBreak "), 96)
+
+    def test_marker_crlf_at_text_edges(self):
+        tpl = os.path.join(self.tmp.name, "경계.hwpx")
+        for markers, breaks in (("&#13;{{첫}}{{둘}}&#10;", 2), ("{{둘}}</hp:t><hp:t>{{첫}}", 2)):
+            make_hwpx(tpl, [p("{{@본문}}" + markers)])
+            block = {"style": "본문", "첫": "\n가", "둘": "나\r"}
+            builder = hwpx_new.Builder(hwpx_new.Template(tpl))
+            builder.plan(block)
+            self.assertTrue(hwpx_new.make(tpl, {"blocks": [block]}, self.out)["ok"])
+            with zipfile.ZipFile(self.out) as z:
+                raw = z.read("Contents/section0.xml")
+            self.assertEqual(raw.count(b":lineBreak "), breaks)
+            self.assertLessEqual(builder.tags, raw.count(b"<"))
+            self.assertLessEqual(builder.size, len(raw))
+
+    def test_first_title_metadata(self):
+        for first in ({}, {"text": ""}, {"text": "첫 제목\n둘째 줄"}):
+            blocks = [dict(first, style="제목"), {"style": "본문", "text": "별첨"},
+                      {"style": "제목", "text": "붙임 내부자료"}]
+            self.assertTrue(hwpx_new.make("보고서", {"blocks": blocks}, self.out)["ok"])
+            with zipfile.ZipFile(self.out) as z:
+                hpf = z.read("Contents/content.hpf").decode()
+            title = "첫 제목" if first.get("text") else "새 문서"
+            self.assertIn(f"<opf:title>{title}</opf:title>", hpf)
+
+    def test_marker_cost_before_build(self):
+        tpl = os.path.join(self.tmp.name, "반복.hwpx")
+        key = "{{값}}" * 100
+        note = "<hp:ctrl><hp:footNote><hp:subList>" + p(key) + "</hp:subList></hp:footNote></hp:ctrl>"
+        rows = "<hp:tr>" + cell(0, 0, "{{@표}}") + "</hp:tr><hp:tr>" + cell(1, 0, inner=note) + "</hp:tr>"
+        for limit, value, code in (("MAX_XML_BYTES", "&<>" * 12, "too_large"),
+                                   ("MAX_XML_TAGS", "가\r\n" * 110, "too_complex")):
+            for sections, b in (([p(key) + p("{{@본문}}")], {"style": "본문"}),
+                                ([p("{{@본문}}"), p(key)], {"style": "본문"}),
+                                ([p("{{@본문}}" + key)], {"style": "본문", "값": value}),
+                                ([p(key, table(2, 1, rows))], {"style": "표", "rows": [["가"], ["나"]], "값": value})):
+                make_hwpx(tpl, sections)
+                with mock.patch.object(hwpx_new, limit, 10000), mock.patch.object(
+                        hwpx_new.Builder, "block", side_effect=AssertionError("사전 검사 누락")):
+                    with self.assertRaises(hwpx_core.HwpxError) as cm:
+                        hwpx_new.make(tpl, {"fields": {"값": value}, "blocks": [b]}, self.out)
+                    self.assertEqual(cm.exception.code, code)
+                self.assertFalse(os.path.exists(self.out))
+
+    def test_exact_table_cost_and_package_limits(self):
+        for block in ({"style": "표", "rows": [["&" * 30] * 10] * 15},
+                      {"style": "표", "header": ["첫째", "둘째", "<"], "widths": [3, 5, 2],
+                       "rows": [["병합", "한\n글", 0], ["^", None, False]] * 10}):
+            data = {"blocks": [block]}
+            self.assertTrue(hwpx_new.make("보고서", data, self.out)["ok"])
+            with zipfile.ZipFile(self.out) as z:
+                xml = [z.read(n) for n in z.namelist() if n.lower().endswith((".hpf", ".xml", ".rdf"))]
+                section = z.read("Contents/section0.xml")
+            builder = hwpx_new.Builder(hwpx_new.Template(hwpx_new.resolve_template("보고서")))
+            builder.plan(block)
+            self.assertEqual((builder.size, builder.tags), (len(section), section.count(b"<")))
+            os.remove(self.out)
+            for key, n, error in (("MAX_XML_BYTES", len(section), "too_large"),
+                                  ("MAX_TOTAL_XML_BYTES", sum(map(len, xml)), "too_large"),
+                                  ("MAX_TOTAL_XML_TAGS", sum(x.count(b"<") for x in xml), "too_complex")):
+                with mock.patch.object(hwpx_new, key, n - 1), mock.patch.object(
+                        hwpx_new.Builder, "block", side_effect=AssertionError("한도 초과 표 생성")):
+                    with self.assertRaises(hwpx_core.HwpxError) as cm:
+                        hwpx_new.make("보고서", data, self.out)
+                    self.assertEqual(cm.exception.code, error)
+                with mock.patch.object(hwpx_new, key, n):
+                    self.assertTrue(hwpx_new.make("보고서", data, self.out)["ok"])
+                os.remove(self.out)
+
+    def _section_template(self, change):
+        tpl = os.path.join(self.tmp.name, "수정.hwpx")
+        with zipfile.ZipFile(hwpx_new.resolve_template("보고서")) as src, zipfile.ZipFile(tpl, "w") as z:
+            for info in src.infolist():
+                raw = src.read(info)
+                z.writestr(info, change(raw) if info.filename == "Contents/section0.xml" else raw)
+        return tpl
+
+    def test_stream_utf8_aliases(self):
+        data = {"blocks": [{"style": "표", "rows": [["한글", "값\n둘"]]}]}
+        for enc, bom in ((b"utf8", b""), (b"UTF8", b""), (b"Utf8", b"\xef\xbb\xbf"), (b"utf-8", b"\xef\xbb\xbf")):
+            tpl = self._section_template(lambda raw: bom + re.sub(rb'encoding="[^"]+"', b'encoding="' + enc + b'"', raw))
+            self.assertTrue(hwpx_new.make(tpl, data, self.out)["ok"])
+            self.assertEqual(hwpx_core.load(self.out).tables[0].grid(), data["blocks"][0]["rows"])
+            with zipfile.ZipFile(self.out) as z:
+                self.assertIn(b'encoding="' + enc + b'"', z.read("Contents/section0.xml"))
+
+    def test_stream_error_code(self):
+        path = os.path.join(self.tmp.name, "내용.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"blocks": [{"style": "표", "rows": [["문서"]]}]}, fh)
+        for exc in (ET.ParseError("raw error"), ValueError("raw error"), LookupError("raw error")):
+            exc.code = 4
+            with mock.patch.object(ET, "iterparse", side_effect=exc):
+                code, text = run_new("new", "--template", "보고서", "--content", path, "-o", self.out, "--format", "json")
+            self.assertEqual((code, json.loads(text)["error"]), (2, "broken_xml"))
+            self.assertNotIn("raw error", text)
+            self.assertFalse(os.path.exists(self.out))
+
+    def test_generated_and_saved_grid_dimensions(self):
+        table_fn = hwpx_new.Builder._table
+        serialize = hwpx_new.Editor.serialize
+        for width in (3, 256):
+            data = {"blocks": [{"style": "표", "rows": [list(range(width))]}]}
+            for attr, old in (("colCnt", width), ("rowCnt", 1)):
+                def corrupt(builder, tbl, *args):
+                    table_fn(builder, tbl, *args)
+                    tbl.set(attr, str(old + 1))
+
+                def change(ed, name):
+                    return serialize(ed, name).replace(f'{attr}="{old}"'.encode(), f'{attr}="{old + 1}"'.encode(), 1)
+
+                for patch in (mock.patch.object(hwpx_new.Builder, "_table", corrupt),
+                              mock.patch.object(hwpx_new.Editor, "serialize", change)):
+                    with patch, self.assertRaises(hwpx_core.HwpxError) as cm:
+                        hwpx_new.make("보고서", data, self.out)
+                    self.assertEqual(cm.exception.code, "save_failed")
+                    self.assertFalse(os.path.exists(self.out))
+
+    def test_stream_swapped_values_and_missing_row(self):
+        data = {"blocks": [{"style": "표", "rows": [["VAL1", "VAL2"], ["VAL3", "VAL4"]]}]}
+        serialize = hwpx_new.Editor.serialize
+        with open(self.out, "wb") as fh:
+            fh.write(b"old")
+        for mode in ("swap", "row", "addr", "span"):
+            def change(ed, name):
+                raw = serialize(ed, name)
+                if b"VAL1" not in raw:
+                    return raw
+                if mode == "swap":
+                    return raw.replace(b"VAL1", b"VAL0").replace(b"VAL4", b"VAL1").replace(b"VAL0", b"VAL4")
+                if mode == "row":
+                    return re.sub(rb"<hp:tr>.*?</hp:tr>", b"", raw, count=1, flags=re.S)
+                if mode == "addr":
+                    return raw.replace(b'colAddr="0"', b'colAddr="1"', 1)
+                return raw.replace(b'rowSpan="1"', b'rowSpan="2"', 1)
+            with mock.patch.object(hwpx_new.Editor, "serialize", change), self.assertRaises(hwpx_core.HwpxError) as cm:
+                hwpx_new.make("보고서", data, self.out)
+            self.assertEqual(cm.exception.code, "save_failed")
+            with open(self.out, "rb") as fh:
+                self.assertEqual(fh.read(), b"old")
+
+    def test_stream_bogus_row_tail(self):
+        serialize = hwpx_new.Editor.serialize
+        grid = {"style": "표", "rows": [["원본"], ["추가"]]}
+        with open(self.out, "wb") as fh:
+            fh.write(b"old")
+        for style in ("본문", "제목"):
+            block = {"style": style, "text": "승인"}
+            for blocks in ([block], [block, grid], [grid, block]):
+                for row in ("<hp:tr />", "<hp:tr></hp:tr>", '<x:tr xmlns:x="urn:other"/>'):
+                    def change(ed, name):
+                        return serialize(ed, name).replace("승인".encode(), ("승인" + row + "취소").encode(), 1)
+
+                    with self.subTest(style=style, blocks=blocks, row=row), mock.patch.object(
+                            hwpx_new.Editor, "serialize", change), self.assertRaises(hwpx_core.HwpxError) as cm:
+                        hwpx_new.make("보고서", {"blocks": blocks}, self.out)
+                    self.assertEqual(cm.exception.code, "save_failed")
+                    with open(self.out, "rb") as fh:
+                        self.assertEqual(fh.read(), b"old")
+
+    def test_xml_space_table_cost_before_cloning(self):
+        tpl = os.path.join(self.tmp.name, "공백.hwpx")
+        note = "<hp:ctrl><hp:footNote><hp:subList>" + p("abcde" * 200) + "</hp:subList></hp:footNote></hp:ctrl>"
+        rows = ("<hp:tr>" + cell(0, 0, "{{@표}}") + "</hp:tr><hp:tr>"
+                + cell(1, 0, "견본", inner=note) + "</hp:tr>")
+        data = {"blocks": [{"style": "표", "rows": [["가", "나"]] * 10}]}
+        for attr in ('xml:space="preserve"', 'xmlns:x="urn:other" x:kind="고정"'):
+            fixed = p("책임자").replace("<hp:t>", f"<hp:t {attr}>")
+            make_hwpx(tpl, [fixed + p("", table(2, 1, rows))])
+            with mock.patch.object(hwpx_new, "MAX_XML_BYTES", 20000), mock.patch.object(
+                    hwpx_new.Builder, "_table", side_effect=AssertionError("한도 초과 표 생성")):
+                with self.assertRaises(hwpx_core.HwpxError) as cm:
+                    hwpx_new.make(tpl, data, self.out)
+                self.assertEqual(cm.exception.code, "too_large")
+            self.assertFalse(os.path.exists(self.out))
+
+    def test_cost_namespace_prefixes(self):
+        data = {"blocks": [{"style": "본문", "text": "본문\n계속"},
+                           {"style": "표", "header": ["가", "나"], "rows": [["&\n끝", "겹\r\n줄\n"], ["", 0]]}]}
+        for alias in (b"h", b"hpara", b"doc_p", b"long.prefix"):
+            def rename(raw):
+                return raw.replace(b"xmlns:hp=", b"xmlns:" + alias + b"=").replace(
+                    b"<hp:", b"<" + alias + b":").replace(b"</hp:", b"</" + alias + b":")
+            tpl = self._section_template(rename)
+            self.assertTrue(hwpx_new.make(tpl, data, self.out)["ok"])
+            with zipfile.ZipFile(self.out) as z:
+                raw = z.read("Contents/section0.xml")
+            self.assertIn(b"<" + alias + b":lineBreak", raw)
+            builder = hwpx_new.Builder(hwpx_new.Template(tpl))
+            for block in data["blocks"]:
+                builder.plan(block)
+            self.assertEqual((builder.size, builder.tags), (len(raw), raw.count(b"<")))
+            with mock.patch.object(hwpx_new, "MAX_XML_BYTES", len(raw)):
+                self.assertTrue(hwpx_new.make(tpl, data, self.out)["ok"])
+            with mock.patch.object(hwpx_new, "MAX_XML_BYTES", len(raw) - 1), mock.patch.object(
+                    hwpx_new.Builder, "_table", side_effect=AssertionError("한도 초과 표 생성")):
+                with self.assertRaises(hwpx_core.HwpxError) as cm:
+                    hwpx_new.make(tpl, data, self.out)
+                self.assertEqual(cm.exception.code, "too_large")
+
+    def test_fit_shrinking_width_cost(self):
+        tpl = os.path.join(self.tmp.name, "제목.hwpx")
+        width = 'width="00000000001000"'
+        tc = cell(0, 0, "{{@제목}}").replace("</hp:tc>", f'<hp:cellSz {width} height="1000"/></hp:tc>')
+        box = table(1, 1, f'<hp:sz {width}/><hp:tr>{tc}</hp:tr>')
+        make_hwpx(tpl, [p("", '<hp:secPr><hp:pagePr width="50000"/></hp:secPr>') + p("", box)])
+        data = {"blocks": [{"style": "제목", "text": "맞춤 제목"}]}
+        self.assertTrue(hwpx_new.make(tpl, data, self.out)["ok"])
+        with zipfile.ZipFile(self.out) as z:
+            raw = z.read("Contents/section0.xml")
+        self.assertNotIn(width.encode(), raw)
+        with mock.patch.object(hwpx_new, "MAX_XML_BYTES", len(raw)):
+            self.assertTrue(hwpx_new.make(tpl, data, self.out)["ok"])
+
+    def test_table_escaped_attribute_cost(self):
+        tpl = os.path.join(self.tmp.name, "주소.hwpx")
+        body = cell(1, 0).replace('rowAddr="1"', 'rowAddr="&#9;1"')
+        rows = "<hp:tr>" + cell(0, 0, "{{@표}}") + "</hp:tr><hp:tr>" + body + "</hp:tr>"
+        make_hwpx(tpl, [p("", table(2, 1, rows))])
+        data = {"blocks": [{"style": "표", "rows": [["값"]] * 12}]}
+        self.assertTrue(hwpx_new.make(tpl, data, self.out)["ok"])
+        with zipfile.ZipFile(self.out) as z:
+            raw = z.read("Contents/section0.xml")
+        with mock.patch.object(hwpx_new, "MAX_XML_BYTES", len(raw)):
+            self.assertTrue(hwpx_new.make(tpl, data, self.out)["ok"])
+
+    def test_fit_header_preflight(self):
+        title = {"style": "제목", "text": "가" * 15}
+        grid = {"style": "표", "rows": [["값"] * 3] * 8}
+        for blocks in ([title, grid], [grid, title, title], [grid, dict(title, fit=False), title]):
+            data = {"blocks": blocks}
+            self.assertTrue(hwpx_new.make("보고서", data, self.out)["ok"])
+            with zipfile.ZipFile(self.out) as z:
+                xml = [z.read(n) for n in z.namelist() if n.lower().endswith((".xml", ".hpf", ".rdf"))]
+                header = z.read("Contents/header.xml")
+            with zipfile.ZipFile(hwpx_new.resolve_template("보고서")) as z:
+                self.assertEqual(header.count(b"<hh:charPr "), z.read("Contents/header.xml").count(b"<hh:charPr ") + 1)
+            for key, limit, error in (("MAX_TOTAL_XML_TAGS", sum(x.count(b"<") for x in xml), "too_complex"),
+                                      ("MAX_TOTAL_XML_BYTES", sum(map(len, xml)), "too_large"),
+                                      ("MAX_XML_TAGS", header.count(b"<"), "too_complex"),
+                                      ("MAX_XML_BYTES", len(header), "too_large")):
+                with mock.patch.object(hwpx_new, key, limit):
+                    self.assertTrue(hwpx_new.make("보고서", data, self.out)["ok"])
+                with mock.patch.object(hwpx_new, key, limit - 1), mock.patch.object(
+                        hwpx_new.Builder, "_table", side_effect=AssertionError("맞춤 비용 검사 전 표 생성")):
+                    with self.assertRaises(hwpx_core.HwpxError) as cm:
+                        hwpx_new.make("보고서", data, self.out)
+                    self.assertEqual(cm.exception.code, error)
+
+    def test_table_release_and_paragraph_verification(self):
+        data = {"blocks": [{"style": "표", "rows": [["가", "나"]] * 30}]}
+        verify = hwpx_new.Editor._verify_saved
+        def check(ed, tmp):
+            def reread(path):
+                self.assertTrue(ed.expected_tables)
+                self.assertFalse(any(len(tbl) for tbl in ed.expected_tables))
+                return hwpx_core.load(path)
+            with mock.patch("hwpx_fill.load", side_effect=reread):
+                return verify(ed, tmp)
+        with mock.patch.object(hwpx_new.Editor, "_verify_saved", check):
+            self.assertTrue(hwpx_new.make("보고서", data, self.out)["ok"])
+        with open(self.out, "rb") as fh:
+            original = fh.read()
+        serialize = hwpx_new.Editor.serialize
+        for bad in (b"<hp:t>x</hp:t>", b""):
+            def change(ed, name):
+                return serialize(ed, name).replace("<hp:t>가</hp:t>".encode(), bad, 1)
+            with mock.patch.object(hwpx_new.Editor, "serialize", change):
+                with self.assertRaisesRegex(hwpx_core.HwpxError, "문단"):
+                    hwpx_new.make("보고서", data, self.out)
+            with open(self.out, "rb") as fh:
+                self.assertEqual(fh.read(), original)
 
     def test_table_cost_before_cloning(self):
         def sparse(rows, cols):

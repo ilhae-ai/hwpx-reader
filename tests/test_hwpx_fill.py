@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -78,6 +80,305 @@ class Fill(unittest.TestCase):
             os.remove(out)
         code, text = run_fill("fill", self.src, "--values", values, "-o", out, "--format", "json", *extra)
         return code, json.loads(text), out
+
+    def test_cell_inline_before_and_overwrite(self):
+        for old, before in (("<hp:hyphen/>", "-"), ("A<hp:tab/>B<hp:nbSpace/>C", "A\tB C"),
+                            ("취약<hp:fwSpace/>시설<hp:lineBreak/>A<hp:hyphen/>1", "취약 시설\nA-1"),
+                            ("  ", ""), ("<hp:fwSpace/><hp:nbSpace/>", "")):
+            row = "<hp:tr>" + cell(0, 0, "비고") + cell(0, 1, old, name="참고") + "</hp:tr>"
+            make_hwpx(self.src, [p("", table(1, 2, row))])
+            for target in ({"cell": "표 1 (1,2)"}, {"label": "비고"}, {"name": "참고"}):
+                item = dict(target, value="교량")
+                if before:
+                    code, report, out = self.fill([item])
+                    self.assertEqual((code, report["results"][0]["error"]), (1, "not_empty"))
+                    self.assertFalse(os.path.exists(out))
+                code, report, out = self.fill([dict(item, overwrite=bool(before))])
+                self.assertEqual((code, report["results"][0]["before"]), (0, before))
+
+    def test_inline_preview_and_search_offsets(self):
+        note = "<hp:ctrl><hp:hiddenComment><hp:subList>" + p("비밀 ○○") + "</hp:subList></hp:hiddenComment></hp:ctrl>"
+        line = "서울<hp:fwSpace/>A<hp:hyphen/>12<hp:tab/>지하<hp:lineBreak/>층<hp:nbSpace/>○○"
+        make_hwpx(self.src, [p(line, note) + p("", table(1, 1, "<hp:tr>" + cell(0, 0, line) + "</hp:tr>"))])
+        code, report, out = self.fill([{"find": "○○", "nth": 2, "value": "7"}, {"find": "12", "value": "13"}])
+        self.assertEqual(code, 0, report)
+        with zipfile.ZipFile(out) as z:
+            self.assertEqual(z.read("Preview/PrvText.txt").decode(), "서울 A-13\t지하\n층 ○○\r\n서울 A-12\t지하\n층 7")
+
+    def test_field_guide_after_empty_runs(self):
+        note = "<hp:ctrl><hp:hiddenComment><hp:subList>" + p("메모") + "</hp:subList></hp:hiddenComment></hp:ctrl>"
+        begin = ('<hp:ctrl><hp:fieldBegin id="7" type="CLICK_HERE" name="신청인">'
+                 '<hp:parameters><hp:stringParam name="Direction">○○</hp:stringParam></hp:parameters>'
+                 '</hp:fieldBegin></hp:ctrl>')
+        for empty in ("<hp:t/>", "<hp:t> </hp:t>", "<hp:t/><hp:t><hp:fwSpace/></hp:t>"):
+            body = (begin + empty + '</hp:run><hp:run charPrIDRef="8">' + note +
+                    '<hp:t>○</hp:t><hp:t>○</hp:t><hp:ctrl><hp:fieldEnd beginIDRef="7"/></hp:ctrl>')
+            make_hwpx(self.src, [p("", body)])
+            for target in ({"name": "신청인"}, {"find": "○○"}):
+                code, report, out = self.fill([dict(target, value="홍길동")])
+                self.assertEqual(code, 0, report)
+                with zipfile.ZipFile(out) as z:
+                    xml = z.read("Contents/section0.xml").decode()
+                self.assertIn('<hp:run charPrIDRef="8">' + note + "<hp:t>홍길동</hp:t>", xml)
+                self.assertEqual(xml.count(note), 1)
+
+    def test_fill_cumulative_xml(self):
+        for name, raw in (("settings.xml", b"<HWPApplicationSetting/>"), ("Extra/other.rdf", b"<RDF/>")):
+            make_hwpx(self.src, [p("○○")])
+            with zipfile.ZipFile(self.src, "a") as z:
+                z.writestr(name, raw + b"<!--" + b"<" * 50 + b"-->")
+            ed = hwpx_fill.Editor(self.src, hwpx_core.load(self.src))
+            with mock.patch.object(hwpx_core, "MAX_TOTAL_XML_TAGS", ed.pkg._tag_total + 1):
+                code, report, out = self.fill([{"find": "○○", "value": "가\n나\n다"}])
+                self.assertEqual((code, report["error"]), (2, "too_complex"))
+                self.assertFalse(os.path.exists(out))
+            with mock.patch.object(hwpx_core, "MAX_TOTAL_XML_BYTES", ed.pkg._xml_total + 2):
+                code, report, out = self.fill([{"find": "○○", "value": "값" * 10}])
+                self.assertEqual((code, report["error"]), (2, "too_large"))
+                self.assertFalse(os.path.exists(out))
+
+    def test_cell_and_find_linebreaks(self):
+        row = "<hp:tr>" + cell(0, 0, "표제") + cell(0, 1, name="칸") + cell(0, 2, "○○") + "</hp:tr>"
+        make_hwpx(self.src, [p("", table(1, 3, row))])
+        for target in ({"cell": "표 1 (1,2)"}, {"name": "칸"}, {"label": "표제"}):
+            code, report, out = self.fill([dict(target, value="가\n나"), {"find": "○○", "value": "가\n나"}])
+            self.assertEqual(code, 0, report)
+            with zipfile.ZipFile(out) as z:
+                root = ET.fromstring(z.read("Contents/section0.xml"))
+            counts = [[hwpx_core.local(e.tag) for e in tc.iter()] for tc in root.iter() if hwpx_core.local(tc.tag) == "tc"]
+            self.assertEqual([(tags.count("p"), tags.count("lineBreak")) for tags in counts[1:]], [(2, 0), (1, 1)])
+
+    def test_date_v150_stray_day_limitation(self):
+        # 1.5.0의 한계: 추천대로 월까지만 채우면 빈 일자의 ‘일’이 남는다.
+        make_hwpx(self.src, [p("작성일    년    월    일")])
+        mark, = hwpx_fill.collect_slots(hwpx_core.load(self.src), 10)["placeholders"]
+        self.assertEqual(mark["fill"], {"find": "    년    월", "value": ""})
+        for opts in ({}, {"nth": 1}, {"all": True}):
+            code, report, out = self.fill([dict(mark["fill"], value=" 2026. 12. 6.", **opts)])
+            self.assertEqual(code, 0, report)
+            self.assertEqual(report["warnings"], [])
+            self.assertEqual(hwpx_core.load(out).paragraphs[0].text, "작성일 2026. 12. 6.    일")
+
+    def test_date_v150_numbered_labels_and_years(self):
+        blank = "년    월    일"
+        for prefix in ("신청인1 ", "보호자2 ", "① ", "확정일 2026", "확정일 20   ",
+                       "확정일 2026<hp:fwSpace/>", "확정일 2026<hp:nbSpace/>"):
+            with self.subTest(prefix=prefix):
+                text = prefix + blank + " / 대리인 " + blank
+                row = "<hp:tr>" + cell(0, 0, text) + "</hp:tr>"
+                make_hwpx(self.src, [p("", table(1, 1, row))])
+                slots = hwpx_fill.collect_slots(hwpx_core.load(self.src), 10)["placeholders"]
+                self.assertEqual([m["fill"] for m in slots], [dict(find=blank, value="", nth=i) for i in (1, 2)])
+                shown = prefix.replace("<hp:fwSpace/>", " ").replace("<hp:nbSpace/>", " ")
+                for opts, first, second in (({"nth": 1}, "값", blank), ({"nth": 2}, blank, "값"),
+                                            ({"all": True}, "값", "값")):
+                    code, report, out = self.fill([dict(opts, find=blank, value="값")])
+                    self.assertEqual(code, 0, report)
+                    self.assertEqual(hwpx_core.load(out).tables[0].grid(), [[shown + first + " / 대리인 " + second]])
+
+    def test_date_v150_month_nth_and_all(self):
+        month = "    년    월"
+        make_hwpx(self.src, [p("신청일" + month + "    일 / 정산월" + month)])
+        slots = hwpx_fill.collect_slots(hwpx_core.load(self.src), 10)["placeholders"]
+        self.assertEqual([m["fill"] for m in slots], [dict(find=month, value="", nth=i) for i in (1, 2)])
+        for opts, expected in (({"nth": 1}, "신청일값    일 / 정산월    년    월"),
+                               ({"nth": 2}, "신청일    년    월    일 / 정산월값"),
+                               ({"all": True}, "신청일값    일 / 정산월값")):
+            code, report, out = self.fill([dict(opts, find=month, value="값")])
+            self.assertEqual(code, 0, report)
+            self.assertEqual(hwpx_core.load(out).paragraphs[0].text, expected)
+        # nth는 원문 순번, all은 같은 자리표시 전체만 센다.
+        make_hwpx(self.src, [p("신청일 " + month + "    일 / 정산월" + month)])
+        for opts, expected in (({"nth": 1}, "신청일 값    일 / 정산월    년    월"),
+                               ({"all": True}, "신청일     년    월    일 / 정산월값")):
+            code, report, out = self.fill([dict(opts, find=month, value="값")])
+            self.assertEqual(code, 0, report)
+            self.assertEqual(hwpx_core.load(out).paragraphs[0].text, expected)
+
+    def test_partial_date_legacy_matches(self):
+        for prefix, find, suffix, value in (
+                ("2026", "년    월    일", "", "년 3월 4일"),
+                ("20  ", "년    월    일", "", "년 4월 5일"),
+                ("", "      년    3월", "    일", " 2026년 3월"),
+                ("", "   년 12 월", "   일", " 2026년 12월")):
+            blank = "완료일     년    월    일"
+            lines = ["작성일" + prefix + find + suffix, blank, "검토일" + prefix + find + suffix]
+            make_hwpx(self.src, ["".join(p(s) for s in lines)])
+            marks = hwpx_fill.collect_slots(hwpx_core.load(self.src), 10)["placeholders"]
+            self.assertEqual(len(marks), 3)
+            for m in marks:
+                code, rep, out = self.fill([dict(m["fill"], value="값")])
+                self.assertEqual(code, 0, rep)
+                self.assertEqual(rep["results"][0]["before"], m["text"])
+            for opts in ({"all": True}, {"nth": 3 if find.startswith("년") else 2}):
+                code, rep, out = self.fill([dict(opts, find=find, value=value)])
+                self.assertEqual(code, 0, rep)
+                expected = [s.replace(find, value) if i == 2 or (i == 0 and "all" in opts) else s
+                            for i, s in enumerate(lines)]
+                self.assertEqual([q.text for q in hwpx_core.load(out).paragraphs], expected)
+
+    def test_date_v150_layout_matrix(self):
+        # c95685a에서 가져온 두 갈래로 후보 범위와 all의 필터링을 따로 대조한다.
+        old = re.compile(r"년\s{2,}월\s{2,}일|(?<![\d\s])\s{2,}년\s+(?:\d{1,2}\s*)?월")
+        spaces = (" ", "  ", "   ", "    ", "　")
+        para = ET.fromstring(f"<hs:sec {NS}>" + p("원문") + "</hs:sec>")[0]
+        for year, month, day, gap, sep, tail in itertools.product(
+                spaces + ("2026", "20    "), ("", "3"), ("일", "15일", ""), spaces, spaces,
+                ("", " ", ")", "일자", "일시", "일수", "2026년  월  일")):
+            date = year + "년" + gap + month + "월" + (sep + day if day else "")
+            text = "가    년" + gap + month + "월 / 나" + date + tail
+            if tail == " ":
+                text += "/ 다" + date
+            para[0][0].text = text
+            search = hwpx_fill.ParagraphSearch(para)
+            spans = [m.span() for m in old.finditer(text)]
+            self.assertEqual(list(search.marks()), spans, text)
+            for find in ("년    월    일", "    년    월", "    년    월    일"):
+                raw = [m.span() for m in re.finditer(find, text)]
+                self.assertEqual(search.hits(find), [a for a, b in raw], text)
+                kept = [a for a, b in raw if not old.fullmatch(find) or (a, b) in spans]
+                self.assertEqual(search.hits(find, True), kept, text)
+
+    def test_date_v150_ranges(self):
+        full = "    년 월 일"
+        for sep in ("∼", "～", "~", "〜"):
+            make_hwpx(self.src, [p("사업기간" + full + sep + full)])
+            slots = hwpx_fill.collect_slots(hwpx_core.load(self.src), 10)["placeholders"]
+            self.assertEqual([m["fill"] for m in slots], [dict(find="    년 월", value="", nth=i) for i in (1, 2)])
+            for opts, first, second in (({"nth": 1}, "값", full), ({"nth": 2}, full, "값"),
+                                        ({"all": True}, "값", "값")):
+                code, report, out = self.fill([dict(opts, find=full, value="값")])
+                self.assertEqual(code, 0, report)
+                self.assertEqual(hwpx_core.load(out).paragraphs[0].text, "사업기간" + first + sep + second)
+
+    def test_date_v150_label_prefix_limitation(self):
+        blank = "년    월    일"
+        for prefix, label in (("2026", "일자"), ("20   ", "일수"), ("", "일정")):
+            make_hwpx(self.src, [p("정산월 " + prefix + blank + label[1:] + ": 미정")])
+            slot, = hwpx_fill.collect_slots(hwpx_core.load(self.src), 10)["placeholders"]
+            self.assertEqual(slot["fill"], dict(find=blank, value=""))
+            code, report, out = self.fill([dict(slot["fill"], value="값")])
+            self.assertEqual(code, 0, report)
+            self.assertEqual(hwpx_core.load(out).paragraphs[0].text, "정산월 " + prefix + "값" + label[1:] + ": 미정")
+        make_hwpx(self.src, [p("납부일 2026" + blank + " / 정산월 " + blank + "자: 미정")])
+        code, report, out = self.fill([dict(find=blank, nth=1, value="년 4월 8일")])
+        self.assertEqual(code, 0, report)
+        self.assertEqual(hwpx_core.load(out).paragraphs[0].text, "납부일 2026년 4월 8일 / 정산월 " + blank + "자: 미정")
+
+    def test_date_v150_inline_boundaries(self):
+        for tag, shown in (("tab", "\t"), ("fwSpace", " "), ("nbSpace", " "), ("lineBreak", "\n")):
+            sep = "<hp:" + tag + "/>"
+            make_hwpx(self.src, [p("신청일    년 월" + sep + "일.") + p("납부    년" + sep + "월    일")])
+            slot, = hwpx_fill.collect_slots(hwpx_core.load(self.src), 10)["placeholders"]
+            self.assertEqual(slot["fill"], dict(find="    년 월", value=""))
+            code, report, out = self.fill([dict(slot["fill"], value="값")])
+            self.assertEqual(code, 0, report)
+            self.assertEqual(hwpx_core.load(out).paragraphs[0].text, "신청일값" + shown + "일.")
+            code, report, _ = self.fill([dict(find="    년 월" + shown + "일", value="값")])
+            self.assertEqual((code, report["results"][0]["error"]), (1, "not_found"))
+
+    def test_date_v150_dotted_find_only(self):
+        first, second = "2026.  .  .", "2027.  .  ."
+        make_hwpx(self.src, [p(first + second)])
+        self.assertEqual(hwpx_fill.collect_slots(hwpx_core.load(self.src), 10)["placeholders"], [])
+        for i, find in enumerate((first, second)):
+            for opts in ({}, {"nth": 1}, {"all": True}):
+                code, rep, out = self.fill([dict(find=find, value="값", **opts)])
+                self.assertEqual(code, 0, rep)
+                self.assertEqual(hwpx_core.load(out).paragraphs[0].text, first + "값" if i else "값" + second)
+
+    def test_cell_spaces_before_controls(self):
+        note = "<hp:subList>" + p("설명") + "</hp:subList>"
+        controls = {"bookmark": '<hp:bookmark name="서명"/>',
+                    "autoNum": '<hp:autoNum numType="PAGE" num="1"><hp:autoNumFormat type="DIGIT"/></hp:autoNum>',
+                    "footNote": "<hp:footNote>" + note + "</hp:footNote>",
+                    "endNote": "<hp:endNote>" + note + "</hp:endNote>"}
+        for space in ("<hp:fwSpace/>", "<hp:nbSpace/>", '<hp:tab width="8607" leader="0" type="1"/>', "　 ", " <hp:tab/> "):
+            for old, tag in (("", "bookmark"), ("쪽", "autoNum"), ("내용", "footNote"), ("", "endNote")):
+                control = "<hp:ctrl>" + controls[tag] + "</hp:ctrl>"
+                inner = "<hp:t>" + space + "</hp:t>" + control
+                row = "<hp:tr>" + cell(0, 0, old, inner=inner) + "</hp:tr>"
+                make_hwpx(self.src, [p("", table(1, 1, row))])
+                code, rep, out = self.fill([dict(cell="표 1 (1,1)", value="새값\n다음", overwrite=bool(old))])
+                self.assertEqual(code, 0, rep)
+                with zipfile.ZipFile(out) as z:
+                    xml = z.read("Contents/section0.xml").decode()
+                self.assertLess(xml.index("<hp:" + tag), xml.index("새값"))
+                self.assertEqual(xml.count("<hp:" + tag + (" " if tag in ("bookmark", "autoNum") else ">")), 1)
+
+    def test_control_order_tamper(self):
+        before = '<hp:ctrl><hp:bookmark name="A"/></hp:ctrl>'
+        after = '<hp:ctrl><hp:bookmark name="B"/></hp:ctrl>'
+        row = "<hp:tr>" + cell(0, 0, inner=before + "<hp:t>원문</hp:t>" + after) + "</hp:tr>"
+        make_hwpx(self.src, [p("", table(1, 1, row))])
+        serialize = hwpx_fill.Editor.serialize
+        for mode in ("move", "swap"):
+            def tamper(ed, name):
+                raw = serialize(ed, name)
+                if mode == "swap":
+                    return raw.replace(b'name="A"', b'name="X"').replace(b'name="B"', b'name="A"').replace(
+                        b'name="X"', b'name="B"')
+                ctrl = before.replace("/>", " />").encode()
+                self.assertIn(ctrl, raw)
+                return raw.replace(ctrl, b"").replace(b"</hp:t>", b"</hp:t>" + ctrl, 1)
+            with mock.patch.object(hwpx_fill.Editor, "serialize", tamper):
+                code, rep, out = self.fill([dict(cell="표 1 (1,1)", value="값", overwrite=True)])
+            self.assertEqual((code, rep["error"], rep["saved"]), (2, "save_failed", None))
+            self.assertFalse(os.path.exists(out))
+
+    def test_auto_number_format_swap(self):
+        number = ('<hp:ctrl><hp:autoNum numType="PAGE" num="1"><hp:autoNumFormat type="DIGIT"/>'
+                  '</hp:autoNum></hp:ctrl>')
+        serialize = hwpx_fill.Editor.serialize
+        for fmt in ('"ROMAN_CAPITAL"', '"DIGIT" prefixChar="제"'):
+            after = number.replace('"DIGIT"', fmt)
+            row = "<hp:tr>" + cell(0, 0, inner=number + "<hp:t>기존</hp:t>" + after) + "</hp:tr>"
+            make_hwpx(self.src, [p("", table(1, 1, row))])
+
+            def swap(ed, name):
+                raw = serialize(ed, name)
+                a, b = list(re.finditer(rb"<hp:ctrl>.*?</hp:ctrl>", raw))[-2:]
+                self.assertNotEqual(a.group(), b.group())
+                return raw[:a.start()] + b.group() + raw[a.end():b.start()] + a.group() + raw[b.end():]
+
+            with mock.patch.object(hwpx_fill.Editor, "serialize", swap):
+                code, rep, out = self.fill([dict(cell="표 1 (1,1)", value="값", overwrite=True)])
+            self.assertEqual((code, rep["error"]), (2, "save_failed"))
+            self.assertFalse(os.path.exists(out))
+
+    def test_nth_reuses_matches(self):
+        make_hwpx(self.src, [p("○○ ○○○ ○○ " * 100)])
+        ed = hwpx_fill.Editor(self.src, hwpx_core.load(self.src))
+        items = [dict(find="○○", nth=n, value=str(n)) for n in range(1, 301)]
+        with mock.patch.object(ed, "matches", wraps=ed.matches) as matches:
+            results = hwpx_fill.apply_items(ed, items)
+            self.assertEqual(matches.call_count, 1)
+        self.assertTrue(all(r["ok"] for r in results))
+        self.assertTrue(hwpx_fill.paragraph_text(next(ed.paragraphs())).endswith("298 299○ 300 "))
+        make_hwpx(self.src, [p("○○○ ○○")])
+        code, report, _ = self.fill([dict(find="○○", nth=1, value="가"), dict(find="○○", all=True, value="나")])
+        self.assertEqual(code, 0, report)
+
+    def test_slots_totals_and_protected_cells(self):
+        field = '<hp:ctrl><hp:fieldBegin id="1" type="CLICK_HERE" name="작성"/></hp:ctrl>' + \
+                '<hp:ctrl><hp:fieldEnd beginIDRef="1"/></hp:ctrl>'
+        rows = ("<hp:tr>" + cell(0, 0, "서명") + cell(0, 1, name="성명", inner=field) + "</hp:tr>"
+                "<hp:tr>" + cell(1, 0, "사진") + cell(1, 1, name="사진", inner="<hp:pic/>") + "</hp:tr>"
+                "<hp:tr>" + cell(2, 0, "부서") + cell(2, 1, name="부서") + "</hp:tr>")
+        make_hwpx(self.src, [p("", table(3, 2, rows)) + p("□ ○○○ ○○ ○○")])
+        doc = hwpx_core.load(self.src)
+        full = hwpx_fill.collect_slots(doc, 100)
+        self.assertEqual(full["totals"]["placeholders"], 3)
+        self.assertEqual(full["totals"]["click_fields"], 1)
+        self.assertEqual([r.get("has_objects", False) for r in full["named_cells"]], [True, True, False])
+        self.assertTrue(full["empty_cells"][0]["has_objects"])
+        self.assertIn("누름틀", full["empty_cells"][0]["message"])
+        for limit in (0, 1, 2):
+            slots = hwpx_fill.collect_slots(doc, limit)
+            for key, count in slots["totals"].items():
+                self.assertEqual(count, len(full[key]))
+                self.assertEqual(slots["omitted"][key], max(0, count - limit))
+                self.assertEqual(slots[key], full[key][:limit])
 
     def test_area_order_and_locations(self):
         def area(tag, body):
@@ -189,6 +490,42 @@ class Fill(unittest.TestCase):
         for find in ("담당 ○○", "○○○○", "소속○○", "이름○○"):
             code, report, out = self.fill([{"find": find, "value": "X"}])
             self.assertEqual((code, report["results"][0]["error"]), (1, "not_found"))
+
+    def test_fill_linesegarray_cost(self):
+        seg = '<hp:linesegarray><hp:lineseg textpos="0" vertsize="1000"/></hp:linesegarray>'
+        body = p("[안내문]").replace("</hp:p>", seg + "</hp:p>") * 8
+        for alias in ("hwp", "para"):
+            raw = (f'<hs:sec {NS}>' + body + '</hs:sec>').replace("xmlns:hp=", "xmlns:" + alias + "=")
+            raw = raw.replace("hp:", alias + ":")
+            make_hwpx(self.src, [""], raw_sections={0: raw})
+            value = "연수 안내" * 10 + "\n" * 5
+            # v1.5.0의 사전 검사 경계. 접두어 차이를 원본에 더하면 넘지만 캐시는 사라진다.
+            limit = len(raw.encode()) + 8 * (len(value.encode()) + 15 * 5 - len("[안내문]".encode()))
+            with mock.patch.object(hwpx_fill, "MAX_XML_BYTES", limit):
+                code, report, out = self.fill([dict(find="[안내문]", all=True, value=value)])
+            self.assertEqual(code, 0, report)
+            with zipfile.ZipFile(out) as z:
+                section = z.read("Contents/section0.xml")
+            self.assertLess(len(section), limit)
+            self.assertNotIn(b"linesegarray", section)
+            self.assertEqual(section.count(b":lineBreak "), 40)
+
+    def test_fill_prefix_cost_per_section(self):
+        raw = f'<hs:sec {NS}>' + p("○○") + "</hs:sec>"
+        parts = {i: raw.replace("xmlns:hp=", "xmlns:" + alias + "=").replace("hp:", alias + ":")
+                 for i, alias in enumerate(("h", "paragraph"))}
+        make_hwpx(self.src, ["", ""], raw_sections=parts)
+        item = dict(find="○○", value="가\n나\n다", all=True)
+        code, report, out = self.fill([item])
+        self.assertEqual(code, 0, report)
+        with zipfile.ZipFile(out) as z:
+            sizes = [len(z.read(f"Contents/section{i}.xml")) for i in parts]
+        with mock.patch.object(hwpx_fill, "MAX_XML_BYTES", max(sizes)):
+            self.assertEqual(self.fill([item])[0], 0)
+        with mock.patch.object(hwpx_fill, "MAX_XML_BYTES", max(sizes) - 1):
+            self.assertEqual(self.fill([item])[1]["error"], "too_large")
+        with mock.patch.object(hwpx_fill, "MAX_XML_BYTES", min(sizes)):
+            self.assertEqual(self.fill([dict(find="○○", nth=1, value=item["value"])])[0], 0)
 
     def test_size_preflight_per_section(self):
         make_hwpx(self.src, [p("○○ " * 10000)])
@@ -558,6 +895,22 @@ class Fill(unittest.TestCase):
         self.assertEqual([x.text for x in hwpx_core.load(out).paragraphs],
                          ["□ 주요 일정", "응답 ■ 가 ■ 나\n□ 주의", "이름 ○○○ / 부서 행정 / 직급 행정"])
         self.assertEqual(self.fill([dict(items[0], literal=True)])[1]["results"][0]["count"], 3)
+
+    def test_hyphen_checkbox_and_date_limit(self):
+        make_hwpx(self.src, [p("<hp:hyphen/> □ 예 □ 아니오") + p("접수    년    월    일")
+                             + p("제목<hp:lineBreak/><hp:fwSpace/>□ 글머리")])
+        doc = hwpx_core.load(self.src)
+        marks = hwpx_fill.collect_slots(doc, 10)["placeholders"]
+        self.assertEqual([(m["kind"], m["nth"]) for m in marks],
+                         [("체크박스", 1), ("날짜 빈칸", None), ("체크박스", 2)])
+        for n in range(4):
+            limited = hwpx_fill.collect_slots(doc, n)
+            self.assertEqual(limited["placeholders"], marks[:n])
+            self.assertEqual(limited["omitted"]["placeholders"], 3 - n)
+        code, report, out = self.fill([{"find": "□", "all": True, "value": "■"}])
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["results"][0]["count"], 2)
+        self.assertEqual(hwpx_core.load(out).paragraphs[0].text, "- ■ 예 ■ 아니오")
 
     def test_checkboxes_match_reader(self):
         make_hwpx(self.src, [p("☐ 선택<hp:lineBreak/>  ☑ 확인") + p("✔ 제출") + p("□ 제목") + p("■ 제목") + p("기타 ☐")])

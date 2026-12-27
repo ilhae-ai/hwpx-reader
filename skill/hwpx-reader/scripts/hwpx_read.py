@@ -377,11 +377,14 @@ def cmd_tables(doc: Document, args) -> int:
         raise HwpxError("too_large", "병합 칸의 반복 글자 수가 한도를 넘습니다. --fill-merged를 빼 주세요.")
     written = []
     if args.csv_dir is not None:
+        if not args.csv_dir:
+            raise UsageError("bad_output", "CSV 파일을 저장할 폴더를 지정해 주세요.")
+        folder = os.path.realpath(args.csv_dir)
         stem = os.path.splitext(os.path.basename(doc.path))[0]
-        written = [os.path.join(args.csv_dir, f"{stem}_표{t.number}.csv") for t in tables]
+        written = [os.path.join(folder, f"{stem}_표{t.number}.csv") for t in tables]
         for path in written:
             _check_output(doc.path, path)
-        os.makedirs(args.csv_dir, exist_ok=True)
+        os.makedirs(folder, exist_ok=True)
         for t, path in zip(tables, written):
             with _output_file(doc.path, path, encoding="utf-8-sig", newline="") as fh:
                 csv.writer(fh).writerows([csv_safe(v) for v in row] for row in t.grid(fill_merged=args.fill_merged))
@@ -538,13 +541,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def cmd_preview(doc: Document, args) -> int:
     out = args.out if args.out is not None else f"{os.path.splitext(os.path.basename(args.file))[0]}_미리보기.html"
+    # abspath는 링크를 따라가기 전에 ..를 지운다. 실제로 쓸 부모 폴더부터 확정한다.
+    folder, name = os.path.split(out)
+    folder = os.path.realpath(folder or ".")
+    out = os.path.join(folder, name)
     _check_output(args.file, out)
     html_text, stats = hwpx_preview.render_document(doc, images=not args.no_images)
-    folder = os.path.dirname(os.path.abspath(out))
     os.makedirs(folder, exist_ok=True)
     with _output_file(args.file, out, encoding="utf-8", newline="") as f:
         f.write(html_text)
-    result = {"ok": True, "file": os.path.abspath(out), **stats}
+    result = {"ok": True, "file": out, **stats}
     if args.format == "json":
         emit_json(result)
         return 0

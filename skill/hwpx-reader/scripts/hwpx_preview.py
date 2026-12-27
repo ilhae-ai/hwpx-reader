@@ -217,8 +217,7 @@ class _Renderer:
         self.repeat_bytes = 0
         self.note_counts = {"각주": 0, "미주": 0}
         self.notes: List[str] = []
-        self.header_html = ""
-        self.footer_html = ""
+        self.hf = {"header": {}, "footer": {}}
 
     def escape(self, text):
         # 긴 문단 하나가 여러 글자 조각으로 나뉘어 있어도 합치기 전에 검사한다.
@@ -306,15 +305,16 @@ class _Renderer:
     def control(self, c) -> str:
         name = local(c.tag)
         if name in ("header", "footer"):
+            variants = self.hf[name]
+            page = c.get("applyPageType")
+            if page not in ("ODD", "EVEN"):
+                page = "BOTH"
             sub = first_child(c, "subList")
-            if (name == "header" and not self.header_html) or (name == "footer" and not self.footer_html):
+            if page not in variants and sub is not None:
                 before = self.image_bytes
-                content = self.paragraphs(sub) if sub is not None else ""
-                self.hf_image_bytes += self.image_bytes - before
-                if name == "header":
-                    self.header_html = content
-                else:
-                    self.footer_html = content
+                content = self.paragraphs(sub)
+                if content:
+                    variants[page] = (content, self.image_bytes - before)
             return ""
         if name in ("footNote", "endNote"):
             kind = "각주" if name == "footNote" else "미주"
@@ -428,10 +428,23 @@ class _Renderer:
                 f'{caption}{"".join(rows)}</table>')
 
     # 섹션 ----------------------------------------------------------------
+    def _page_margin(self, name, css):
+        # 자동 쪽 나눔을 알 수 없어 홀짝이 다르면 첫 쪽에 종류별로 한 번씩 모아 보인다.
+        variants = self.hf[name]
+        if not variants:
+            return "", 0, 0
+        before = self.html_bytes
+        if len(variants) == 1:
+            content, images = next(iter(variants.values()))
+            fragment = self.account(f'<div class="hf {css}">{content}</div>')
+            return fragment, self.html_bytes - before, images
+        labels = {"ODD": "홀수 쪽", "EVEN": "짝수 쪽", "BOTH": "양쪽"}
+        content = "".join(f"<small>{labels[page]}</small>{value}" for page, (value, _) in variants.items())
+        return self.account(f'<div class="hf {css}">{content}</div>'), 0, 0
+
     def section(self, root, sec_pr) -> List[str]:
         """섹션 하나를 쪽별로 나눈 HTML 조각 목록으로."""
-        self.header_html = self.footer_html = ""
-        self.hf_image_bytes = 0
+        self.hf = {"header": {}, "footer": {}}
         page_css = self._page_css(sec_pr)
         pages: List[List[str]] = [[]]
         for p in root:
@@ -445,13 +458,10 @@ class _Renderer:
             self.notes = []
 
         # 본문과 같은 조각을 참조한 채 합계만 먼저 계산한다. 쪽마다 긴 문자열을 다시 만들지 않는다.
-        head = f'<div class="hf head">{self.header_html}</div>' if self.header_html else ""
-        foot = f'<div class="hf foot">{self.footer_html}</div>' if self.footer_html else ""
-        prev = self.html_bytes
-        self.account(head)
-        self.account(foot)
-        extra = (self.html_bytes - prev) * (len(pages) - 1)
-        images = self.hf_image_bytes * (len(pages) - 1)
+        head, head_size, head_images = self._page_margin("header", "head")
+        foot, foot_size, foot_images = self._page_margin("footer", "foot")
+        extra = (head_size + foot_size) * (len(pages) - 1)
+        images = (head_images + foot_images) * (len(pages) - 1)
         repeat = (self.repeat_bytes + extra <= MAX_REPEAT_BYTES and
                   self.image_bytes + images <= MAX_TOTAL_IMAGE_BYTES and
                   self.html_bytes + extra <= MAX_HTML_BYTES)
@@ -466,10 +476,10 @@ class _Renderer:
         for i, body in enumerate(pages):
             self.stats["pages"] += 1
             out.append(self.account(f'<section class="page" style="{page_css}">'))
-            if not i or repeat:
+            if not i or (repeat and head_size):
                 out.append(head)
             out.extend(body)
-            if not i or repeat:
+            if not i or (repeat and foot_size):
                 out.append(foot)
             out.append(self.account(f'<div class="pno">{self.stats["pages"]}</div></section>\n'))
         return out

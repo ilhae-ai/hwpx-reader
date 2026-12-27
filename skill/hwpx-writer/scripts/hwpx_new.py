@@ -44,6 +44,7 @@ import os
 import re
 import sys
 import xml.etree.ElementTree as ET
+from collections import Counter
 from html import escape
 from typing import Dict, List, Optional, Tuple
 
@@ -54,7 +55,7 @@ if not os.path.exists(os.path.join(_HERE, "hwpx_core.py")):  # 저장소에서 �
 
 from hwpx_core import (  # noqa: E402
     MAX_GRID_CELLS, MAX_TABLE_COLS, MAX_TABLE_ROWS, MAX_XML_BYTES, MAX_XML_TAGS, HwpxError,
-    children, first_child, load, local, to_int, use_utf8_output,
+    MAX_TOTAL_XML_BYTES, MAX_TOTAL_XML_TAGS, children, first_child, load, local, to_int, use_utf8_output,
 )
 from hwpx_read import _ArgumentParser  # noqa: E402
 from hwpx_fill import (  # noqa: E402
@@ -152,7 +153,7 @@ def _keys(search):
         yield m
 
 
-def _substitute(p, values, role=None, text=None):
+def _substitute(p, values, role=None, text=None, measure=None):
     """원래 문단의 표시만 한꺼번에 바꾼다. 삽입한 값은 다시 검색하지 않는다."""
     edits = []
     search = ParagraphSearch(p)
@@ -165,8 +166,69 @@ def _substitute(p, values, role=None, text=None):
     if role:
         edits.extend((i, i + len(role), text) for i in search.hits(role))
     if edits:
+        if measure is not None:
+            # 빈 태그 축약까지 실제 치환과 같게 두고 긴 값은 한 글자로 대신한다.
+            measure.update(value for _, _, value in edits if value)
+            edits = [(a, b, "x" if value else "") for a, b, value in edits]
         replace_ranges(p, edits)
     return bool(edits)
+
+
+def _expansion(counts, prefix_size):
+    tags = size = 0
+    for value, count in counts.items():
+        # 같은 조각의 이웃 값·원문과 합쳐질 수 있는 양 끝은 세지 않는다.
+        # 임시 글자 x가 두 원문 줄바꿈 사이를 가르므로 양쪽 모두 뺄 수 있다.
+        inner = value[int(value.startswith("\n")):len(value) - int(value.endswith("\r"))]
+        text = inner.replace("\r\n", "\n").replace("\r", "\n")
+        tags += count * text.count("\n")
+        size += count * (xml_text_size(text, prefix_size) - 1)
+    return tags, size
+
+
+def _attr_size(value):
+    # 숫자로 바꿀 원래 속성도 이스케이프된 바이트 수로 뺀다.
+    return len(ET.tostring(ET.Element("e", a=value), encoding="utf-8")) - len(b'<e a="" />')
+
+
+def _prefix_size(ed, name, samples=()):
+    # 저장할 섹션의 등록 순서를 따른다. xml은 선언 없이도 항상 같은 접두어다.
+    ns = ed.namespaces[name]
+    bindings = dict(ns)
+    prefixes = {uri: key for key, uri in ns if bindings[key] == uri}
+    prefixes["http://www.w3.org/XML/1998/namespace"] = "xml"
+    sizes = set()
+    uncertain = False
+    for part in (ed.roots[name], *samples):
+        for node in part.iter():
+            for key in (node.tag, *node.attrib):
+                if key.startswith("{") and key[1:].partition("}")[0] not in prefixes:
+                    uncertain = True
+            if local(node.tag) in ("p", "run", "t"):
+                key = prefixes.get(node.tag[1:].partition("}")[0]) if node.tag.startswith("{") else None
+                sizes.add(len(key.encode("utf-8")) + 1 if key else 0)
+    known = {k.encode("utf-8") + b":" for k in prefixes.values()} if uncertain else None
+    return min(sizes, default=0), known
+
+
+def _structural_size(raw, known, section=False):
+    # 조각과 섹션에서 달라질 수 있는 접두어만 뺀다. 글자와 따옴표 안의 속성값은 그대로 센다.
+    size = len(raw)
+    if known is not None:
+        # 섹션 머리는 원문 그대로 저장한다. 견본 조각에는 머리가 없다.
+        start = re.search(rb"<(?![?!])[^>]*>", raw).end() if section else 0
+        for tag in re.compile(rb"<[^>]+>").finditer(raw, start):
+            for m in re.finditer(rb'"[^"]*"|(?:</?| )([^\s:=<>/"]+:)', tag[0]):
+                if m[1] and m[1] not in known:
+                    size -= len(m[1])
+    return size
+
+
+def _check_limits(tags, size, total_tags, total_size):
+    if tags > MAX_XML_TAGS or total_tags > MAX_TOTAL_XML_TAGS:
+        raise HwpxError("too_complex", "예상 XML 태그 수가 한도를 넘습니다. 표의 행·열 수나 블록 수를 줄여 주세요.")
+    if size > MAX_XML_BYTES or total_size > MAX_TOTAL_XML_BYTES:
+        raise HwpxError("too_large", "예상 XML 크기가 한도를 넘습니다. 표의 칸 수나 글자 수를 줄여 주세요.")
 
 
 def _validate_fields(root, name):
@@ -190,6 +252,56 @@ def _sample_paragraphs(sample, tbl):
             yield from walk(child)
 
     return walk(sample)
+
+
+def _validate_sample_rows(tbl, marker, parents):
+    # 행 안의 표시는 키로 쓰지 않는다. 복제할 개체의 표시 경계와 버릴 문단의 숨은 설명만 검사한다.
+    rows = children(tbl, "tr")
+    removed, replaced = set(rows[2:]), set()
+    for tr in rows[:2]:
+        for tc in children(tr, "tc"):
+            sub = first_child(tc, "subList")
+            paras = children(sub, "p") if sub is not None else []
+            if paras:
+                replaced.add(paras[0])
+                removed.update(paras[1:])
+    if any(local(e.tag) == "hiddenComment" for part in removed for e in part.iter()):
+        raise HwpxError("bad_template", f"{marker} 견본의 지워질 행이나 칸의 둘째 이후 문단에 숨은 설명이 있습니다. "
+                        "머리행·본문행 칸의 첫 문단으로 옮겨 주세요.")
+
+    def walk(node):
+        if node in removed:
+            return
+        if local(node.tag) == "p" and node not in replaced:
+            yield node
+        for child in node:
+            yield from walk(child)
+
+    _template_keys((p for tr in rows[:2] for p in walk(tr)), parents)
+
+
+def _template_keys(paras, parents):
+    # 같은 글 영역의 문단끼리만 잇는다. 칸이나 각주 사이의 서로 무관한 중괄호는 제외한다.
+    keys, pending = set(), {}
+    for p in paras:
+        search = ParagraphSearch(p)
+        keys.update(m.group(1).strip() for m in _keys(search))
+        area = parents[p]
+        text = search.text
+        if area in pending and "{" not in text and "}" not in text:
+            pending[area].append(text)
+            continue
+        if area in pending:
+            fragment = "".join(pending.pop(area))
+            joined = fragment + text
+            match = _KEY.match(joined)
+            if match and match.end() > len(fragment):
+                raise HwpxError("bad_template", f"{match.group()} 표시가 문단에 걸쳐 있습니다. 한 문단에 넣으세요.")
+            text = joined
+        tail = re.search(r"\{\{[^{}]*$|\{\{[^{}]+\}$|\{$", text)
+        if tail:
+            pending[area] = [tail.group()]
+    return keys
 
 
 class Template:
@@ -240,12 +352,13 @@ class Template:
                 self.ed.dirty.add(sec)
         if self.anchor is None:
             raise HwpxError("bad_template", "템플릿에 견본 문단({{@역할}})이 없습니다.")
-        self.fields = sorted({m.group(1).strip() for p in self.ed.paragraphs() for m in _keys(ParagraphSearch(p))})
+        self.fields = sorted(_template_keys(self.ed.paragraphs(), self.ed.parents))
         self.keys = {}
         for role, sample in self.samples.items():
             tbl = self.data_table(role)
-            self.keys[role] = {m.group(1).strip() for q in _sample_paragraphs(sample, tbl)
-                               for m in _keys(ParagraphSearch(q))}
+            if tbl is not None:
+                _validate_sample_rows(tbl, self.markers[role], self.ed.parents)
+            self.keys[role] = _template_keys(_sample_paragraphs(sample, tbl), self.ed.parents)
 
     def data_table(self, role: str, sample=None) -> Optional[ET.Element]:
         """데이터 표 견본: 2행 이상인 표의 첫 행에 역할 표시가 있으면 그 표."""
@@ -364,20 +477,63 @@ def _body_width(tpl: "Template") -> int:
 
 
 class Builder:
-    def __init__(self, tpl: Template):
+    def __init__(self, tpl: Template, fields=None, extra=None):
         self.tpl = tpl
         header = tpl.ed.pkg.read_bytes(HEADER).decode("utf-8") if tpl.ed.pkg.has(HEADER) else None
         self.shapes = _CharShapes(header)
         self.body_width = _body_width(tpl)
         self.grid_cells = 0
         self.costs = {}
-        # 견본을 뺀 본문을 기준으로 삼고, 실제 저장과 같은 네임스페이스 접두어를 쓴다.
-        sec = tpl.anchor[0]
-        raw = tpl.ed.serialize(sec)
-        if not len(tpl.ed.roots[sec]) and not tpl.ed.roots[sec].text:
-            raw += b"</hs:sec>"  # 견본만 있던 섹션도 블록을 넣으면 닫는 태그가 생긴다.
-        self.tags, self.size = raw.count(b"<"), len(raw)
+        self.next_id = tpl.ed.next_id
         self.size_margin = 0
+        self.prefix_size, self.known = _prefix_size(tpl.ed, tpl.anchor[0], tpl.samples.values())
+        self.closing = 0
+        self.fit_margin = 0
+        # itemCnt가 0으로 시작하면 글자 모양을 더해도 자릿수가 줄 수 있다.
+        count = re.search(r'<hh:charProperties\b[^>]*\bitemCnt="(\d+)', header or "")
+        self.header_margin = len(count[1].encode("utf-8")) if count else 0
+        self._base_cost(fields or {}, extra or {})
+
+    def _base_cost(self, fields, extra):
+        # validate_package가 원본 XML을 파트마다 한 번씩 센 합계에서 바뀔 부분만 뺀다.
+        ed = self.tpl.ed
+        sec = self.tpl.anchor[0]
+        self.other_tags, self.other_size = ed.pkg._tag_total, ed.pkg._xml_total
+        counts, restore = {}, []
+        if self.tpl.fields:
+            for p in ed.paragraphs():
+                if "{{" not in ParagraphSearch(p).text:
+                    continue
+                # 원문에 줄바꿈 문자가 있으면 임시 치환에서 생기는 요소도 되돌린다.
+                restore.extend((h, a, getattr(h, a), list(h) if h is t else None) for h, a, t in _pieces(p))
+                if _substitute(p, fields, measure=counts.setdefault(ed.owner[p], Counter())):
+                    ed.touch(p)
+        for name in list(ed.dirty - {sec}) + [sec] + list(extra):
+            orig = ed.raw[name] if name in ed.raw else ed.pkg.read_bytes(name)
+            raw = extra[name] if name in extra else ed.serialize(name)
+            prefix, known = _prefix_size(ed, name) if name in ed.roots else (0, None)
+            tags, size = _expansion(counts.get(name, {}), prefix)
+            tags += raw.count(b"<")
+            size += _structural_size(raw, known, section=True)
+            self.other_tags -= orig.count(b"<")
+            self.other_size -= len(orig)
+            if name == sec:
+                if not len(ed.roots[sec]) and not ed.roots[sec].text:
+                    self.closing = len(re.search(rb"<([^?!\s>/][^\s>/]*)", raw).group(1)) + 3
+                self.tags, self.size = tags, size
+            else:
+                _check_limits(tags, size, 0, 0)
+                self.other_tags += tags
+                self.other_size += size
+        for h, a, value, original in restore:
+            if original is not None:
+                h[:] = original
+            setattr(h, a, value)
+        self._limits()
+
+    def _limits(self):
+        size = self.size - self.fit_margin
+        _check_limits(self.tags, size, self.tags + self.other_tags, size + self.other_size - self.header_margin)
 
     def _renumber(self, el: ET.Element):
         """표의 같은 견본 칸을 여러 번 복제할 때도 필드 시작·끝을 한 쌍씩 갱신한다."""
@@ -413,29 +569,49 @@ class Builder:
         unused = set(b) - {"style"} - allowed - self.tpl.keys[style]
         if unused:
             raise FillError("bad_value", f"'{style}' 블록에서 쓰지 않는 키입니다({', '.join(sorted(unused))}).")
+        if not is_table and not isinstance(b.get("text", ""), str):
+            raise FillError("bad_value", f"'{style}' 블록의 text는 문자열이어야 합니다.")
         data = self._table_data(b) if is_table else None
         self._check_cost(style, b, data)
         return style, data
 
-    def block(self, b, style, data) -> ET.Element:
-        is_table = data is not None
+    def _text_block(self, b, style):
         clone = copy.deepcopy(self.tpl.samples[style])
-        clone.set("pageBreak", "0")
+        text = self._drop_repeated_bullet(style, b.get("text", ""))
+        for p in clone.iter():
+            if local(p.tag) == "p":
+                _substitute(p, b, self.tpl.markers[style], text)
+        if b.get("fit", True):
+            self._fit_boxes(clone)
+        return clone
+
+    def prepare_boxes(self, planned, extra):
+        # 데이터 표를 펼치기 전에 제목 상자만 맞춘다. 번호는 나중에 원래 블록 순서로 붙인다.
+        boxes = {i: self._text_block(b, style) for i, b, style, data, _ in planned
+                 if data is None and b.get("fit", True)
+                 and any(local(e.tag) == "tc" for e in self.tpl.samples[style].iter())}
+        header = self.shapes.patched()
+        if header is not None:
+            raw = extra[HEADER] = header.encode("utf-8")
+            tags = raw.count(b"<")
+            _check_limits(tags, len(raw), 0, 0)
+            self.other_tags += tags - self.shapes.text.count("<")
+            self.other_size += len(raw) - len(self.shapes.text.encode("utf-8"))
+        self.fit_margin = self.header_margin = 0
+        self._limits()
+        return boxes
+
+    def block(self, b, style, data, prepared=None) -> ET.Element:
+        is_table = data is not None
         if is_table:
+            clone = copy.deepcopy(self.tpl.samples[style])
             tbl = self.tpl.data_table(style, clone)
             for p in _sample_paragraphs(clone, tbl):
                 _substitute(p, b)
             self._table(tbl, b, *data)
         else:
-            text = b.get("text", "")
-            if not isinstance(text, str):
-                raise FillError("bad_value", f"'{style}' 블록의 text는 문자열이어야 합니다.")
-            text = self._drop_repeated_bullet(style, text)
-            for p in clone.iter():
-                if local(p.tag) == "p":
-                    _substitute(p, b, self.tpl.markers[style], text)
-        if not is_table and b.get("fit", True):
-            self._fit_boxes(clone)
+            clone = prepared if prepared is not None else self._text_block(b, style)
+        clone.set("pageBreak", "0")
         drop_linesegs(clone)
         self._renumber(clone)
         if is_table:
@@ -482,6 +658,11 @@ class Builder:
     def _fit_boxes(self, clone: ET.Element):
         """제목 상자·소제목 칸처럼 표 칸에 든 글자가 넘치면, 칸(1행 표)을 본문 폭까지 넓히고
         그래도 넘치면 글자 크기를 줄여 한 줄에 맞춘다. 많이 줄여야 하면 원래 크기로 두고 줄을 바꾼다."""
+        def resize(node, key, value):
+            old = node.get(key)
+            self.size += len(value) - (_attr_size(old) if old is not None else -len(key) - 4)
+            node.set(key, value)
+
         parent = {c: p for p in clone.iter() for c in p}
         for tc in [el for el in clone.iter() if local(el.tag) == "tc"]:
             sub, csz = first_child(tc, "subList"), first_child(tc, "cellSz")
@@ -505,8 +686,8 @@ class Builder:
             if sz is not None and to_int(tbl.get("rowCnt")) == 1 and self.body_width > 0:
                 grow = min(math.ceil((need - avail) / FIT_SAFETY), self.body_width - to_int(sz.get("width")))
                 if grow > 0:
-                    csz.set("width", str(to_int(csz.get("width")) + grow))
-                    sz.set("width", str(to_int(sz.get("width")) + grow))
+                    resize(csz, "width", str(to_int(csz.get("width")) + grow))
+                    resize(sz, "width", str(to_int(sz.get("width")) + grow))
                     avail += grow * FIT_SAFETY
             if need <= avail:
                 continue
@@ -523,7 +704,7 @@ class Builder:
             if any(h < min(old, FIT_MIN_HEIGHT) or h < old * FIT_MIN_SCALE for _, _, old, h in resized):
                 continue  # 한 조각이라도 너무 작아지면 원래 크기로 줄바꿈
             for run, cid, _, h in resized:
-                run.set("charPrIDRef", self.shapes.resized(cid, h))
+                resize(run, "charPrIDRef", self.shapes.resized(cid, h))
 
     def _table_data(self, b):
         """견본 복제나 빈칸 확장 전에 읽기 한도를 확인한다."""
@@ -560,7 +741,7 @@ class Builder:
             return cells[-1]
         return cells[1] if len(cells) > 2 else cells[0]
 
-    def _cost(self, el, omit=()):
+    def _cost(self, el, values, omit=(), role=None, text=None):
         if el in self.costs:
             return self.costs[el]
 
@@ -586,76 +767,116 @@ class Builder:
             clean.set("pageBreak", "0")
 
         drop_linesegs(clean)
-        # 새 번호와 칸 주소·크기는 자릿수가 달라진다. 최소 길이와 여유분을 따로 센다.
-        margin = 0
+        counts = Counter()
+        if values is not None:
+            for p in clean.iter():
+                if local(p.tag) == "p":
+                    _substitute(p, values, role, text, counts)
+        tags, size = _expansion(counts, self.prefix_size)
+        # 표 틀과 칸을 따로 세면 번호 순서는 달라도 전체 자릿수는 같다.
+        # 필드 끝에서 재사용하는 시작 번호는 최소 네 자리만 센다.
+        ids = 0
         for node in clean.iter():
             tag = local(node.tag)
             if tag == "p" or (tag in _SHAPE_TAGS and node.get("id") is not None):
+                for key in ("id", "instid"):
+                    if key == "id" or key in node.attrib:
+                        node.set(key, "1001")
+                        ids += 1
+            elif tag == "fieldBegin":
                 node.set("id", "1001")
-                margin += 3
-            if tag in ("cellAddr", "cellSpan", "cellSz", "tbl", "sz"):
-                for key in ("rowAddr", "colAddr", "rowSpan", "colSpan", "width", "height", "rowCnt", "colCnt"):
-                    if key in node.attrib:
-                        margin += max(len(node.get(key)), 10 if key in ("width", "height") else 5) - 1
-                        node.set(key, "0")
-
+                ids += 1
+            elif tag == "fieldEnd":
+                node.set("beginIDRef", "1001")
         # 조각마다 xmlns 선언이 반복되지 않도록 임시 루트 안쪽만 잰다.
         wrapper = ET.Element("root")
         wrapper.append(clean)
         raw = self.tpl.ed.xml_bytes(wrapper).split(b">", 1)[1][:-len(b"</root>")]
-        self.costs[el] = (raw.count(b"<"), len(raw) - padding + margin, margin)
+        self.costs[el] = (tags + raw.count(b"<"), size + _structural_size(raw, self.known) - padding, ids)
         return self.costs[el]
 
-    def _check_cost(self, style, b, data):
-        """모든 블록의 생성 비용을 첫 복제 전에 합산한다. 빈칸 확장과 병합도 반영한다."""
-        sample = self.tpl.samples[style]
-        if data is not None:
-            rows, nhead, ncols = data
-            trs = children(self.tpl.data_table(style), "tr")
-            tags, size, margin = self._cost(sample, set(trs))
-            prototypes = [children(tr, "tc") for tr in trs[:2]]
-            if not all(prototypes):
-                raise FillError("bad_template", "표 견본의 머리행과 본문행에 각각 칸이 있어야 합니다.")
-            row_costs = [self._cost(tr, set(cells)) for tr, cells in zip(trs, prototypes)]
-            for r, row in enumerate(rows):
-                index = 0 if r < nhead else 1
-                cells = prototypes[index]
-                t, n, extra = row_costs[index]
-                margin += extra
-                tags += t
-                size += n
-                for j in range(ncols):
-                    v = row[j] if j < len(row) else None
-                    if isinstance(v, str) and v.strip() in (MERGE_LEFT, MERGE_UP):
-                        continue
-                    span = 1
-                    while j + span < len(row) and str(row[j + span]).strip() == MERGE_LEFT:
-                        span += 1
-                    t, n, extra = self._cost(self._proto(cells, j, span, ncols))
-                    tags += t
-                    size += n
-                    margin += extra
-                    if v is not None and v != "":
-                        # 빈 <hp:t />가 여닫는 태그로 바뀌고 줄바꿈마다 요소 하나가 생긴다.
-                        text = str(v).replace("\r\n", "\n").replace("\r", "\n")
-                        tags += 1 + text.count("\n")
-                        size += len(b"</hp:t>") - 2 + xml_text_size(text)
-        else:
-            tags, size, margin = self._cost(sample)
-            text = b.get("text", "")
-            if isinstance(text, str):
-                tags += text.count("\n")
-                size += xml_text_size(text)
+    def _add_cost(self, cost):
+        tags, size, ids = cost
         self.tags += tags
         self.size += size
-        self.size_margin += margin
-        if self.tags > MAX_XML_TAGS:
-            raise HwpxError("too_complex", "예상 XML 태그 수가 한도를 넘습니다. 표의 행·열 수나 블록 수를 줄여 주세요.")
-        # 여유분만으로 정상 입력을 거부하지 않는다. 경계에서는 저장할 XML의 실제 크기로 판정한다.
-        if self.size - self.size_margin > MAX_XML_BYTES:
-            raise HwpxError("too_large", "예상 XML 크기가 한도를 넘습니다. 표의 칸 수나 글자 수를 줄여 주세요.")
+        if self.closing:
+            self.tags += 1
+            self.size += self.closing
+            self.closing = 0
+        for _ in range(ids):
+            while self.next_id in self.tpl.ed.used_ids:
+                self.next_id += 1
+            self.size += len(str(self.next_id)) - 4
+            self.next_id += 1
 
-    def _table(self, tbl, b, data, nhead, ncols):
+    def _check_cost(self, style, b, data):
+        """입력값을 복제하지 않고 치환 횟수와 실제 주소·번호 자릿수까지 센다."""
+        sample = self.tpl.samples[style]
+        # 추가 키의 값과 빈 태그 축약 여부는 블록마다 달라질 수 있다.
+        if self.tpl.keys[style] or data is None:
+            self.costs.clear()
+        if data is None:
+            text = self._drop_repeated_bullet(style, b.get("text", ""))
+            # 자동 맞춤으로 줄어들 수 있는 속성값은 맞춤이 끝날 때까지 보류한다.
+            if b.get("fit", True) and any(local(e.tag) == "tc" for e in sample.iter()):
+                for node in sample.iter():
+                    key = {"sz": "width", "cellSz": "width", "run": "charPrIDRef"}.get(local(node.tag))
+                    if key and key in node.attrib:
+                        self.fit_margin += _attr_size(node.get(key))
+            self._add_cost(self._cost(sample, b, role=self.tpl.markers[style], text=text))
+            self._limits()
+            return
+
+        rows, nhead, ncols = data
+        tbl = self.tpl.data_table(style)
+        trs = children(tbl, "tr")
+        spans, widths, heights = self._layout(tbl, b, *data)
+        self._add_cost(self._cost(sample, b, set(trs)))
+
+        def digits(node, key, value):
+            # 견본 속성이 없으면 공백·이름·등호·따옴표도 새로 붙는다.
+            old = node.get(key)
+            return len(str(value)) - (_attr_size(old) if old is not None else -len(key) - 4)
+
+        self.size += digits(tbl, "rowCnt", len(rows)) + digits(tbl, "colCnt", ncols)
+        sz = first_child(tbl, "sz")
+        if sz is not None and sum(heights):
+            self.size += digits(sz, "height", sum(heights))
+        prototypes = [children(tr, "tc") for tr in trs[:2]]
+        row_costs = [self._cost(tr, None, set(cells)) for tr, cells in zip(trs, prototypes)]
+        bases = {}
+        for r, row in enumerate(rows):
+            index = 0 if r < nhead else 1
+            self._add_cost(row_costs[index])
+            for j, v in enumerate(row):
+                if spans is not None and (r, j) not in spans:
+                    continue
+                rs, cs = spans[r, j] if spans is not None else (1, 1)
+                tc = self._proto(prototypes[index], j, cs, ncols)
+                if tc not in bases:
+                    addr, span, csz = (first_child(tc, tag) for tag in ("cellAddr", "cellSpan", "cellSz"))
+                    if addr is None or span is None or (sz is not None and csz is None):
+                        raise FillError("bad_template", "표 견본 칸에 주소·병합 범위 또는 크기가 없습니다.")
+                    base = sum(digits(el, key, 0) for el, key in (
+                        (addr, "rowAddr"), (addr, "colAddr"), (span, "rowSpan"), (span, "colSpan")))
+                    if csz is not None:
+                        base += digits(csz, "width", 0) + digits(csz, "height", 0)
+                    bases[tc] = base, csz is not None, self._cost(tc, None)
+                base, has_size, cost = bases[tc]
+                self._add_cost(cost)
+                extra = len(str(r)) + len(str(j)) + len(str(rs)) + len(str(cs)) - 4
+                if has_size:
+                    extra += len(str(sum(widths[j:j + cs]))) + len(str(sum(heights[r:r + rs]))) - 2
+                self.size += base + extra
+                self.size_margin += extra  # 한 자리 주소만 셌을 때와의 차이(진단용)
+                if v is not None and v != "":
+                    text = str(v).replace("\r\n", "\n").replace("\r", "\n")
+                    self.tags += 1 + text.count("\n")
+                    added = len(b"</t>") + self.prefix_size - 2 + xml_text_size(text, self.prefix_size)
+                    self.size += added
+            self._limits()
+
+    def _layout(self, tbl, b, data, nhead, ncols):
         trs = children(tbl, "tr")
         for row in data:
             row.extend([""] * (ncols - len(row)))
@@ -668,7 +889,11 @@ class Builder:
             valid = False
         if not valid:
             raise FillError("bad_value", f"widths는 합계도 유한한 양수 {ncols}개의 목록이어야 합니다.")
-        spans = merge_spans(data)
+        # 병합이 없으면 희소 입력도 칸마다 주소 사전을 만들지 않는다.
+        merged = sum(isinstance(v, str) and v.strip() in (MERGE_LEFT, MERGE_UP) for row in data for v in row)
+        # 각 칸은 최소 tc·subList·p·run의 여닫는 태그와 t·주소·병합 범위가 필요하다.
+        _check_limits((len(data) * ncols - merged) * 11, 0, 0, 0)
+        spans = merge_spans(data) if merged else None
         sz = first_child(tbl, "sz")
         hdr_cells, body_cells = children(trs[0], "tc"), children(trs[1], "tc")
         if not hdr_cells or not body_cells:
@@ -691,9 +916,16 @@ class Builder:
             hs = [height(tc) for tc in cells if height(tc) > 0]
             return min(hs) if hs else 0
 
-        tr_templates = (trs[0], trs[1])
         # 병합 칸을 견본으로 쓰면 높이가 크게 남으므로 행 높이로 맞춘다(한글이 글자에 맞춰 늘림)
-        row_h = [row_height(hdr_cells) if r < nhead else row_height(body_cells) for r in range(len(data))]
+        row_h = [row_height(hdr_cells)] * nhead + [row_height(body_cells)] * (len(data) - nhead)
+        return spans, col_w, row_h
+
+    def _table(self, tbl, b, data, nhead, ncols):
+        spans, col_w, row_h = self._layout(tbl, b, data, nhead, ncols)
+        sz = first_child(tbl, "sz")
+        trs = children(tbl, "tr")
+        tr_templates = trs[:2]
+        hdr_cells, body_cells = [children(tr, "tc") for tr in tr_templates]
         for tr in trs:
             tbl.remove(tr)
         # 행마다 모든 견본 칸을 복제했다가 버리지 않도록 행 서식만 남긴다.
@@ -705,9 +937,9 @@ class Builder:
             tr = copy.deepcopy(tr_templates[0 if is_head else 1])
             cells = hdr_cells if is_head else body_cells
             for j in range(ncols):
-                if (r, j) not in spans:
+                if spans is not None and (r, j) not in spans:
                     continue  # 다른 칸에 합쳐진 자리는 쓰지 않는다(한글 저장 방식)
-                rs, cs = spans[(r, j)]
+                rs, cs = spans[r, j] if spans is not None else (1, 1)
                 tc = copy.deepcopy(self._proto(cells, j, cs, ncols))
                 addr, span, csz = first_child(tc, "cellAddr"), first_child(tc, "cellSpan"), first_child(tc, "cellSz")
                 if addr is None or span is None or (sz is not None and csz is None):
@@ -794,7 +1026,17 @@ def make(template: str, content: dict, out: str, preview: Optional[str] = None, 
     fields = content.get("fields") or {}
     if not isinstance(fields, dict) or any(isinstance(v, (dict, list)) for v in fields.values()):
         raise FillError("bad_content", "fields는 {\"이름\": \"값\"} 형태의 객체여야 합니다.")
-    builder = Builder(tpl)
+    title = content.get("title") or next((b.get("text") for b in blocks if isinstance(b, dict)
+                                          and b.get("style") == "제목"), "")
+    if not isinstance(title, str) or not title:
+        title = "새 문서"
+    extra = {}
+    if tpl.ed.pkg.has("Contents/content.hpf"):
+        hpf = tpl.ed.pkg.read_bytes("Contents/content.hpf").decode("utf-8")
+        hpf = re.sub(r"<opf:title>.*?</opf:title>|<opf:title/>",
+                     lambda m: f"<opf:title>{escape(title.splitlines()[0][:200])}</opf:title>", hpf, count=1, flags=re.S)
+        extra["Contents/content.hpf"] = hpf.encode("utf-8")
+    builder = Builder(tpl, fields, extra)
     planned = []
     made: List[ET.Element] = []
     data_tables = 0
@@ -818,9 +1060,10 @@ def make(template: str, content: dict, out: str, preview: Optional[str] = None, 
             pending_break = False
         except FillError as exc:
             errors.append({"index": i, "error": exc.code, "message": exc.message})
+    boxes = builder.prepare_boxes(planned, extra)
     for i, b, style, data, page_break in planned:
         try:
-            el = builder.block(b, style, data)
+            el = builder.block(b, style, data, boxes.pop(i, None))
         except FillError as exc:
             errors.append({"index": i, "error": exc.code, "message": exc.message})
             continue
@@ -842,16 +1085,6 @@ def make(template: str, content: dict, out: str, preview: Optional[str] = None, 
     for k, el in enumerate(made):
         root.insert(index + k, el)
 
-    title = content.get("title") or next((b.get("text") for b in blocks if b.get("style") == "제목"), "") or "새 문서"
-    extra = {}
-    if tpl.ed.pkg.has("Contents/content.hpf"):
-        hpf = tpl.ed.pkg.read_bytes("Contents/content.hpf").decode("utf-8")
-        hpf = re.sub(r"<opf:title>.*?</opf:title>|<opf:title/>",
-                     lambda m: f"<opf:title>{escape(title.splitlines()[0][:200])}</opf:title>", hpf, count=1, flags=re.S)
-        extra["Contents/content.hpf"] = hpf.encode("utf-8")
-    header = builder.shapes.patched()
-    if header is not None:
-        extra[HEADER] = header.encode("utf-8")
     for name in tpl.ed.dirty:
         _validate_fields(tpl.ed.roots[name], name)
     new_doc = tpl.ed.save(out, extra=extra, preview=preview, json_path=json_path)

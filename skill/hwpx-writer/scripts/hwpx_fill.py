@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import io
 import json
 import os
 import posixpath
@@ -36,6 +37,7 @@ import zipfile
 import zlib
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -131,7 +133,7 @@ def check_strings(data, key="입력"):
             check_strings(v, f"{key}[{i}]")
 
 
-def validate_package(pkg, unresolved_spine=()):
+def validate_package(pkg, unresolved_spine=(), verify=None):
     """읽기 전용 복구로 넘어갈 수 있는 손상도 쓰기 전에는 거부한다."""
     infos = pkg.zf.infolist()
     if len(infos) != len({i.filename for i in infos}):
@@ -152,7 +154,7 @@ def validate_package(pkg, unresolved_spine=()):
             pkg.read_bytes(name, limit=MAX_FILE_BYTES)  # 교체·삭제할 항목도 CRC 검사
         if not name.lower().endswith((".xml", ".hpf", ".rdf")):
             continue
-        root = pkg.read_xml(name)
+        root = verify(name) if verify else pkg.read_xml(name)
         expected = "sec" if re.fullmatch(r"Contents/section\d+\.xml", name) else required.get(name)
         if expected and local(root.tag) != expected:
             raise HwpxError("bad_package", f"{name}의 루트 요소가 {expected}이(가) 아닙니다.")
@@ -169,6 +171,7 @@ def validate_package(pkg, unresolved_spine=()):
                 if k not in unresolved_spine and (href.startswith(("Contents/", "BinData/")) or href == "settings.xml"):
                     if not pkg.has(href):
                         raise HwpxError("missing_part", f"content.hpf가 가리키는 {href}이(가) 없습니다.")
+        del root
 
 
 # ZIP 손상·압축 방식·파일 시스템·XML 인코딩 관련 표준 라이브러리 예외
@@ -275,8 +278,8 @@ def _text(t, inline=_SEARCH_INLINE):
     return (t.text or "") + "".join(inline.get(local(c.tag), "") + (c.tail or "") for c in t)
 
 
-def paragraph_text(p: ET.Element) -> str:
-    return "".join(_text(t) for run in children(p, "run") for t in children(run, "t"))
+def paragraph_text(p: ET.Element, inline=_SEARCH_INLINE) -> str:
+    return "".join(_text(t, inline) for run in children(p, "run") for t in children(run, "t"))
 
 
 def _comment_only(ctrl):
@@ -284,11 +287,35 @@ def _comment_only(ctrl):
     return local(ctrl.tag) == "ctrl" and len(ctrl) > 0 and all(local(c.tag) == "hiddenComment" for c in ctrl)
 
 
+def _bullets(text):
+    # 줄 첫머리의 □·■만 공문 글머리다. 표시되는 하이픈은 공백이 아니다.
+    return {m.end() - 1 for m in re.finditer(r"(?m)^[^\S\n]*[□■]", text)}
+
+
+def _merge_dates(others, dates, limit):
+    """기존 날짜 순번을 비워 두고 나머지는 검색 구간 순으로 채운다."""
+    if not dates:
+        return others
+    rows = iter(others)
+    result = []
+    for i, date in dates.items():
+        while len(result) < i:
+            row = next(rows, None)
+            if row is None:
+                break
+            result.append(row)
+        result.append(date)
+    result.extend(rows)
+    return result[:limit]
+
+
 class ParagraphSearch:
     """원문에서 글자 위치와 조판 부호 경계를 한 번만 계산한다."""
 
     def __init__(self, p):
         parts, self.walls, self.spans = [], [], []
+        self.hyphens = []
+        self.extra_boxes = ()
         pos = start = 0
         anchor = None
 
@@ -328,6 +355,8 @@ class ParagraphSearch:
                     boundary()
                     if local(c.tag) == "lineBreak":
                         append("\n", t)
+                    elif local(c.tag) == "hyphen":
+                        self.hyphens.append(pos)
                     append(c.tail, t)
         boundary()
         self.text = "".join(parts)
@@ -354,7 +383,15 @@ class ParagraphSearch:
     def marks(self):
         if self._marks is None:
             self._marks = {}
-            bullets = {m.end() - 1 for m in re.finditer(r"(?m)^[^\S\n]*[□■]", self.text)}
+            bullets = _bullets(self.text)
+            # 검색 좌표에 없는 하이픈도 화면에서는 같은 줄의 □·■ 앞에 보인다.
+            if self.hyphens:
+                self.extra_boxes = set()
+                for i in bullets:
+                    k = bisect_right(self.hyphens, i)
+                    if k and self.hyphens[k - 1] > self.text.rfind("\n", 0, i):
+                        self.extra_boxes.add(i)
+                bullets -= self.extra_boxes
             for a, b, _ in self.spans:
                 text = self.text[a:b]
                 for kind, rx in hwpx_analyze._PLACEHOLDERS:
@@ -522,6 +559,27 @@ def _control_counts(tc):
     return counts
 
 
+def _control_order(runs):
+    """칸 본문의 글자와 조판 부호 순서. 숨은 설명의 임시 번호는 재독 시 달라진다."""
+    order = []
+    for run in runs:
+        for node in run:
+            if local(node.tag) == "t":
+                order.append("t")
+                continue
+            for c in node if local(node.tag) == "ctrl" else (node,):
+                attrs = () if local(c.tag) == "hiddenComment" else tuple(sorted(c.items()))
+                if local(c.tag) == "autoNum":
+                    attrs += tuple((f.tag, tuple(sorted(f.items()))) for f in c if local(f.tag) == "autoNumFormat")
+                order.append((c.tag, attrs))
+    return order
+
+
+def _real_text(t):
+    text = _text(t, _INLINE_TEXT)
+    return bool(text.strip() or "\n" in text)
+
+
 def _cell_controls(paras):
     """글자 앞과 뒤에 남길 조판 부호를 원래 글자 모양별로 모은다."""
     leading, trailing = [], []
@@ -538,7 +596,8 @@ def _cell_controls(paras):
                     if any(len(c) or local(c.tag) not in ("lineBreak", "tab", "fwSpace", "nbSpace", "hyphen")
                            for c in node):
                         raise FillError("has_objects", unsafe)
-                    if target is leading and _text(node):
+                    # 공백·탭은 건너뛰되 명시적인 줄바꿈과 하이픈은 기존 위치를 지킨다.
+                    if target is leading and _real_text(node):
                         target, saved = trailing, None
                     continue
                 if tag in ("secPr", "colPr") or (tag == "ctrl" and all(
@@ -584,6 +643,7 @@ class Editor:
         self.comments = []
         self.next_id = 1001
         self.raw: Dict[str, bytes] = {}
+        self.namespaces, self.prefix_sizes = {}, {}
         self.roots: Dict[str, ET.Element] = {}
         self.parents: Dict[ET.Element, ET.Element] = {}
         self.dirty: set = set()
@@ -598,8 +658,18 @@ class Editor:
             root = _parse_xml(data, name)
             _protect_comments(root, data, self.comments, self.used_ids)
             self.raw[name], self.roots[name] = data, root
+            # 저장 때 등록하는 접두어(콜론 포함)의 바이트 수. 선언이 없으면 하한만 센다.
+            head = re.search(rb"<(?![?!])[^>]*>", data)
+            self.namespaces[name] = re.findall(r"""xmlns:([A-Za-z_][\w.\-]*)\s*=\s*["']([^"']+)["']""",
+                                               data[:head.end()].decode("utf-8"))
+            prefixes = {uri: len(prefix.encode("utf-8")) + 1 for prefix, uri in self.namespaces[name]}
+            if len(dict(self.namespaces[name])) != len(self.namespaces[name]):
+                prefixes.clear()
+            text_tags = set()
             for parent in root.iter():
                 tag = local(parent.tag)
+                if tag in ("p", "run", "t"):
+                    text_tags.add(parent.tag)
                 if tag == "t":
                     self.text_order[parent] = len(self.text_order)
                 elif tag in ("tbl", "footNote", "endNote", "drawText"):
@@ -611,6 +681,8 @@ class Editor:
                 for child in parent:
                     self.parents[child] = parent
                     self.owner[child] = name
+            self.prefix_sizes[name] = min((prefixes.get(tag[1:].partition("}")[0], 0) if tag.startswith("{") else 0
+                                           for tag in text_tags), default=0)
             # 열린 필드를 전부 복사하지 않고 글자마다 가장 안쪽의 범위만 기록한다.
             offsets = defaultdict(int)
             for node, outer in field_nodes(root, name):
@@ -640,22 +712,34 @@ class Editor:
                               if not self._same_grid(tbl, t)}
 
     @staticmethod
+    def _dimensions(tbl):
+        return to_int(tbl.get("rowCnt")), to_int(tbl.get("colCnt"))
+
+    @staticmethod
     def _same_grid(tbl, t):
         # 읽기용으로 잘린 주소·병합 범위로 원본 칸을 찾으면 다른 칸이 바뀔 수 있다.
-        if (to_int(tbl.get("rowCnt")), to_int(tbl.get("colCnt"))) != (t.rows, t.cols):
+        if Editor._dimensions(tbl) != (t.rows, t.cols):
             return False
-        cells = [tc for tr in children(tbl, "tr") for tc in children(tr, "tc")]
+        return Editor._same_cells(list(Editor._grid_cells(tbl)), t)
+
+    @staticmethod
+    def _grid_cells(tbl):
+        for tr in children(tbl, "tr"):
+            for tc in children(tr, "tc"):
+                addr, span = first_child(tc, "cellAddr"), first_child(tc, "cellSpan")
+                r = to_int(addr.get("rowAddr"), -1) if addr is not None else -1
+                k = to_int(addr.get("colAddr"), -1) if addr is not None else -1
+                rs = to_int(span.get("rowSpan"), 1) if span is not None else 1
+                cs = to_int(span.get("colSpan"), 1) if span is not None else 1
+                yield r, k, rs, cs
+
+    @staticmethod
+    def _same_cells(cells, t):
         if len(cells) != len(t.cells):
             return False
         seen = set()
-        for tc, c in zip(cells, t.cells):
-            addr, span = first_child(tc, "cellAddr"), first_child(tc, "cellSpan")
-            if addr is None:
-                return False
-            r, k = to_int(addr.get("rowAddr"), -1), to_int(addr.get("colAddr"), -1)
-            rs = to_int(span.get("rowSpan"), 1) if span is not None else 1
-            cs = to_int(span.get("colSpan"), 1) if span is not None else 1
-            if ((r, k, rs, cs) != (c["row"], c["col"], c["rowspan"], c["colspan"])
+        for (r, k, rs, cs), c in zip(cells, t.cells):
+            if (r < 0 or k < 0 or (r, k, rs, cs) != (c["row"], c["col"], c["rowspan"], c["colspan"])
                     or (r, k) in seen or r + rs > MAX_TABLE_ROWS or k + cs > MAX_TABLE_COLS):
                 return False
             seen.add((r, k))
@@ -718,7 +802,7 @@ class Editor:
         paras = children(sub, "p")
         controls = _cell_controls(paras)
         # 각주·미주 등의 별도 문서에 든 글자는 칸에서 바꿀 값에 포함하지 않는다.
-        before = "\n".join("".join(getattr(h, a) or "" for h, a, _ in _pieces(p)) for p in paras).strip()
+        before = "\n".join(paragraph_text(p, _INLINE_TEXT) for p in paras).strip()
         if before and not overwrite:
             raise FillError("not_empty", f"이미 글자가 있는 칸입니다(현재: {before[:40]}). 덮어쓰려면 \"overwrite\": true.")
         if not paras:
@@ -727,7 +811,9 @@ class Editor:
 
     def set_cell(self, sub, paras, before, controls, value):
         tc = self.parents[sub]
-        self.expected_controls[tc] = _control_counts(tc)
+        leading, trailing = controls
+        order = _control_order(leading) + ["t"] * (value.count("\n") + 1) + _control_order(trailing)
+        self.expected_controls[tc] = _control_counts(tc), order
         first = paras[0]
         for extra in paras[1:]:
             sub.remove(extra)
@@ -762,7 +848,6 @@ class Editor:
             self._register(sub, clone)
             last = clone
         # 줄마다 복제되지 않도록 글자 문단을 다 만든 뒤 처음과 끝에 한 번씩 붙인다.
-        leading, trailing = controls
         for i, saved in enumerate(leading):
             first.insert(i, saved)
             self._register(first, saved)
@@ -852,10 +937,12 @@ class Editor:
             run.insert(list(run).index(ctrl) + 1, t)
             self._register(run, t)
             texts.append(t)
-        for i, t in enumerate(texts):
+        # 빈 조각·앞 공백 뒤에 안내문이 있으면 그 첫 글자의 위치와 서식을 따른다.
+        target = next((t for t in texts if _text(t, _INLINE_TEXT).strip()), texts[0])
+        for t in texts:
             for c in list(t):
                 t.remove(c)
-            t.text = value if not i else ""
+            t.text = value if t is target else ""
             _line_breaks(t, "text", t)
         begin.set("dirty", "1")
         self.touch(p)
@@ -925,7 +1012,7 @@ class Editor:
         text = self.raw[name].decode("utf-8")
         m = re.search(r"<(?![?!])[^>]*>", text)
         head = text[:m.end()]
-        for prefix, uri in re.findall(r"""xmlns:([A-Za-z_][\w.\-]*)\s*=\s*["']([^"']+)["']""", head):
+        for prefix, uri in self.namespaces[name]:
             ET.register_namespace(prefix, uri)
         body = self.xml_bytes(self.roots[name])
         qname = re.match(r"<([^\s>/]+)", m.group(0)).group(1)
@@ -933,14 +1020,163 @@ class Editor:
             raise HwpxError("save_failed", f"{name}의 루트 태그 이름이 바뀌어 저장을 중단했습니다.")
         return head.encode("utf-8") + body[body.index(b">") + 1:]
 
+    def _verify_saved(self, tmp):
+        # 생성 표는 재독 전 크기·칸 주소와 문단 값만 남긴다. fill의 편집 트리는 재사용한다.
+        grids, saved_dims, offsets = {}, {}, {}
+        if self.expected_tables:
+            tables = []
+            for sec in self.names:
+                section_tables = [e for e in self.roots[sec].iter() if local(e.tag) == "tbl"]
+                offsets[sec] = len(tables)
+                tables.extend(section_tables)
+                if sec not in self.dirty:
+                    # 그대로 복사한 섹션은 숨은 설명 안의 표를 제외한 원래 순서를 쓴다.
+                    saved_dims[sec] = [self._dimensions(t) for t in section_tables]
+            if not self.expected_tables.keys() <= set(tables):
+                raise HwpxError("save_failed", "생성한 표를 다시 읽은 결과와 맞출 수 없습니다.")
+            for i, tbl in enumerate(tables):
+                if tbl in self.expected_tables:
+                    grids[i] = (self.expected_tables[tbl], self._dimensions(tbl), list(self._grid_cells(tbl)))
+
+        texts, comments = {}, {}
+        for name in self.dirty:
+            root = self.roots[name]
+            texts[name] = [self.expected[p] if p in self.expected else paragraph_text(p)
+                           for p in root.iter() if local(p.tag) == "p"]
+            if self.comments:
+                comments[name] = [self.comments[int(e.get("raw"))] for e in root.iter()
+                                  if local(e.tag) == "hiddenComment"]
+        if not self.expected_controls:  # 칸별 부호 대조에는 원래 트리의 칸 순서가 필요하다.
+            for tbl in self.expected_tables:
+                del tbl[:]
+
+        new_doc = load(tmp)
+        checked = {s["name"] for s in new_doc.sections}
+
+        # reader가 보정하기 전의 행 경계·주소·병합값을 두 재독 경로에서 똑같이 대조한다.
+        rows, positions = Counter(), Counter()
+
+        def verify_row(i, tr):
+            if i not in grids:
+                return
+            (nr, nc), _, cells = grids[i]
+            r = rows[i]
+            rows[i] += 1
+            for tc in children(tr, "tc"):
+                j = positions[i]
+                positions[i] += 1
+                addr, span = first_child(tc, "cellAddr"), first_child(tc, "cellSpan")
+                if j >= len(cells) or addr is None or span is None:
+                    raise HwpxError("save_failed", f"표 {i + 1}의 칸이나 주소·병합 범위가 다릅니다.")
+                row, col, rs, cs = cells[j]
+                raw = (addr.get("rowAddr"), addr.get("colAddr"), span.get("rowSpan"), span.get("colSpan"))
+                if (row != r or not (1 <= rs <= nr - r and 1 <= cs <= nc - col)
+                        or raw != tuple(map(str, cells[j]))):
+                    raise HwpxError("save_failed", f"표 {i + 1}의 행이나 칸 주소·병합 범위가 다릅니다.")
+
+        def verify(name):
+            if name not in self.dirty:
+                return pkg.read_xml(name)
+            expected = iter(texts.pop(name))
+            mismatch = f"{name}에 저장한 문단의 위치나 값이 예상과 다릅니다."
+            if grids and name in checked and name not in comments and not self.expected_controls:
+                # load가 이미 XML 안전성과 깊이를 검사했다. 문단 시작 순서로 대조하고
+                # 표의 직계 행만 칸 대조 후 비운다. t 아래의 동명 요소 뒤 글자도 문단 값이다.
+                stack, path = [], []
+                dims = saved_dims[name] = []
+                active = []
+                # load → _parse_xml이 UTF-8 선언과 BOM을 검사한 섹션만 이 경로로 온다.
+                # expat에 인코딩을 명시해 utf8 별칭도 같은 UTF-8 바이트로 해석한다.
+                try:
+                    events = ET.iterparse(io.BytesIO(pkg._xml_bytes(name)), events=("start", "end"),
+                                          parser=ET.XMLParser(encoding="utf-8"))
+                    for event, node in events:
+                        tag = local(node.tag)
+                        if event == "start":
+                            path.append(tag)
+                        else:
+                            path.pop()
+                        if tag == "p":
+                            if event == "start":
+                                stack.append(next(expected, None))
+                            elif stack.pop() != paragraph_text(node):
+                                raise HwpxError("save_failed", mismatch)
+                        elif tag == "tbl":
+                            if event == "start":
+                                active.append(offsets[name] + len(dims))
+                                dims.append(self._dimensions(node))
+                            else:
+                                i = active.pop()
+                                if i in grids and len(children(node, "tr")) != rows[i]:
+                                    raise HwpxError("save_failed", f"표 {i + 1}의 행 경계가 다릅니다.")
+                        elif tag == "tr" and event == "end" and path and path[-1] == "tbl":
+                            verify_row(active[-1], node)
+                            # 자손 문단은 이미 대조했다. 행 자체와 tail은 그대로 둔다.
+                            del node[:]
+                except (ET.ParseError, expat.ExpatError, LookupError, ValueError):
+                    raise HwpxError("broken_xml", f"{name}의 XML이 손상되어 읽을 수 없습니다.")
+                if next(expected, None) is not None:
+                    raise HwpxError("save_failed", mismatch)
+                return events.root
+            root = pkg.read_xml(name)
+            if name in comments:
+                saved = []
+                _protect_comments(root, pkg.read_bytes(name), saved)
+                if saved != comments.pop(name):
+                    raise HwpxError("save_failed", f"{name}에 저장한 숨은 설명이 원본과 다릅니다.")
+            if grids and name in offsets:
+                dims = saved_dims[name] = []
+                for tbl in root.iter():
+                    if local(tbl.tag) == "tbl":
+                        for tr in children(tbl, "tr"):
+                            verify_row(offsets[name] + len(dims), tr)
+                        dims.append(self._dimensions(tbl))
+            if (any(next(expected, None) != paragraph_text(p) for p in root.iter() if local(p.tag) == "p")
+                    or next(expected, None) is not None):
+                raise HwpxError("save_failed", mismatch)
+            if self.expected_controls:
+                cells = (e for e in root.iter() if local(e.tag) == "tc")
+                for tc in self.roots[name].iter():
+                    if local(tc.tag) == "tc":
+                        other = next(cells, None)
+                        if tc not in self.expected_controls:
+                            continue
+                        counts, order = self.expected_controls[tc]
+                        sub = first_child(other, "subList") if other is not None else None
+                        if (sub is None or _control_counts(other) != counts or
+                                _control_order(r for p in children(sub, "p") for r in children(p, "run")) != order):
+                            raise HwpxError("save_failed", f"{name}에 저장한 칸의 조판 부호나 순서가 원본과 다릅니다.")
+
+            return root
+
+        # 일반 load에서 건너뛰는 settings.xml 등도 입력과 같은 누적 한도로 검사한다.
+        pkg = Package(tmp)
+        with pkg.zf:
+            validate_package(pkg, self.doc.unresolved_spine, verify)
+        if grids:
+            saved = [dims for sec in self.names for dims in saved_dims.get(sec, ())]
+            if len(tables) != len(new_doc.tables) or len(saved) != len(tables):
+                raise HwpxError("save_failed", "생성한 표를 다시 읽은 결과와 맞출 수 없습니다.")
+            for i, (dims, generated, cells) in grids.items():
+                read = new_doc.tables[i]
+                # reader가 한도에서 잘라 낸 값만으로는 잘못된 257열을 구별할 수 없다.
+                if not (dims == generated == saved[i] == (read.rows, read.cols) and rows[i] == read.rows
+                        and positions[i] == len(cells) and self._same_cells(cells, read)):
+                    raise HwpxError("save_failed", f"표 {read.number}의 크기나 칸 주소가 입력과 다릅니다.")
+        return new_doc
+
     def save(self, out: str, extra: Optional[Dict[str, bytes]] = None, preview=None, json_path=None):
         """검증을 마친 임시 파일만 결과 경로로 옮긴다."""
         out = output_path(out)
         check_paths(self.path, out, preview, json_path)
         changed = {name: self.serialize(name) for name in self.dirty}
+        # 접두어·빈 태그·줄 배치 캐시 등으로 달라진 실제 크기는 압축 전에 확인한다.
+        for name in changed:
+            if len(changed[name]) > MAX_XML_BYTES:
+                raise HwpxError("too_large", f"{name}의 XML 크기가 안전 한도를 넘습니다.")
         changed.update(extra or {})
         drop = {"Preview/PrvImage.png"}
-        plain = (paragraph_text(p) for p in self.paragraphs())
+        plain = (paragraph_text(p, _INLINE_TEXT) for p in self.paragraphs())
         summary = ""
         for text in plain:
             if text:
@@ -966,50 +1202,12 @@ class Editor:
                     new.compress_type = zipfile.ZIP_STORED if info.filename == "mimetype" else info.compress_type
                     new.external_attr = info.external_attr
                     z.writestr(new, data)
+                if not changed.keys() <= set(z.namelist()):
+                    raise HwpxError("save_failed", "저장한 문서에서 변경한 항목이 누락되었습니다.")
             del data
-            parts = list(changed)
             changed.clear()
-            with zipfile.ZipFile(tmp) as z:
-                for name in parts:
-                    if name.lower().endswith((".xml", ".hpf", ".rdf")):
-                        data = z.read(name)
-                        root = _parse_xml(data, name)
-                        if name in self.dirty and self.comments:
-                            saved_comments = []
-                            _protect_comments(root, data, saved_comments)
-                            expected = [self.comments[int(e.get("raw"))] for e in self.roots[name].iter()
-                                        if local(e.tag) == "hiddenComment"]
-                            if saved_comments != expected:
-                                raise HwpxError("save_failed", f"{name}에 저장한 숨은 설명이 원본과 다릅니다.")
-                        del data
-                        if name in self.dirty:
-                            # 비교 기준은 원문에서 계산한 치환 결과와 칸·누름틀을 반영한 문단 순서다.
-                            before = [self.expected[p] if p in self.expected else paragraph_text(p)
-                                      for p in self.roots[name].iter() if local(p.tag) == "p"]
-                            after = [paragraph_text(p) for p in root.iter() if local(p.tag) == "p"]
-                            if before != after:
-                                raise HwpxError("save_failed", f"{name}에 저장한 문단의 위치나 값이 예상과 다릅니다.")
-                            del before, after
-                            if self.expected_controls:
-                                saved = (e for e in root.iter() if local(e.tag) == "tc")
-                                for tc in self.roots[name].iter():
-                                    if local(tc.tag) != "tc":
-                                        continue
-                                    other = next(saved, None)
-                                    if tc in self.expected_controls and (
-                                            other is None or _control_counts(other) != self.expected_controls[tc]):
-                                        raise HwpxError("save_failed", f"{name}에 저장한 칸의 조판 부호가 원본과 다릅니다.")
-                        del root
-            new_doc = load(tmp)
-            if self.expected_tables:
-                # 제목 상자와 고정 표도 표 번호에 포함된다. 생성한 데이터 표의 입력 크기와 주소를 대조한다.
-                tables = [e for sec in self.names for e in self.roots[sec].iter() if local(e.tag) == "tbl"]
-                if len(tables) != len(new_doc.tables) or not self.expected_tables.keys() <= set(tables):
-                    raise HwpxError("save_failed", "생성한 표를 다시 읽은 결과와 맞출 수 없습니다.")
-                for tbl, read in zip(tables, new_doc.tables):
-                    dims = self.expected_tables.get(tbl)
-                    if dims and (dims != (read.rows, read.cols) or not self._same_grid(tbl, read)):
-                        raise HwpxError("save_failed", f"표 {read.number}의 크기나 칸 주소가 입력과 다릅니다.")
+            del plain
+            new_doc = self._verify_saved(tmp)
             umask = os.umask(0)
             os.umask(umask)
             os.chmod(tmp, 0o666 & ~umask)   # 임시 파일은 0600으로 만들어지므로 보통 파일 권한으로 바꾼다
@@ -1061,7 +1259,7 @@ def parse_cell_ref(ref: str) -> Tuple[int, int, int]:
     return int(m.group(1)), int(m.group(2)), int(m.group(3))
 
 
-def resolve(ed: Editor, doc: Document, item: dict) -> dict:
+def resolve(ed: Editor, doc: Document, item: dict, matches=None) -> dict:
     """아직 바꾸지 않은 양식에서 대상 요소 또는 문단별 글자 범위를 확정한다."""
     helpers = {"label": {"table"}, "cell": set(), "find": {"nth", "all", "literal"}, "name": {"kind"}}
     targets = [k for k in helpers if k in item]
@@ -1094,7 +1292,7 @@ def resolve(ed: Editor, doc: Document, item: dict) -> dict:
             raise FillError("bad_target", "find는 비어 있지 않은 문자열이어야 합니다.")
         nth = item.get("nth")
         filter_marks = item.get("all") and not item.get("literal")
-        hits = ed.matches(find, filter_marks)
+        hits = (matches or ed.matches)(find, bool(filter_marks))
         if not item.get("all"):
             hits = hits[(nth or 1) - 1:(nth or 1)]
         n = len(hits)
@@ -1144,14 +1342,15 @@ def resolve(ed: Editor, doc: Document, item: dict) -> dict:
     return {"where": ed.location(tc)[1], "tc": tc}
 
 
-def xml_text_size(text):
+def xml_text_size(text, prefix_size=3):
     """이스케이프와 한글 줄바꿈을 포함한 UTF-8 크기. 치환 문자열을 미리 만들지 않는다."""
     return (len(text.encode("utf-8")) + 4 * text.count("&") + 3 * (text.count("<") + text.count(">"))
-            + (len(b"<hp:lineBreak />") - 1) * text.count("\n"))
+            + (len(b"<lineBreak />") + prefix_size - 1) * text.count("\n"))
 
 
 def check_fill_size(ed, plans, items, skipped):
-    sizes, tags = Counter(), Counter()
+    # v1.5.0의 원본 기준 검사와 별개로, 긴 접두어의 증폭은 삽입할 글자만 센다.
+    sizes, tags, inserted = Counter(), Counter(), Counter()
     for i, plan in plans.items():
         if i in skipped:
             continue
@@ -1172,16 +1371,26 @@ def check_fill_size(ed, plans, items, skipped):
         counts = Counter(ed.owner[p] for p, _, _ in plan["hits"])
         delta = added - xml_text_size(plan["before"])
         for name, count in counts.items():
-            sizes[name] += count * delta
+            prefix = ed.prefix_sizes[name]
+            if prefix > 3 and breaks and "\r" not in value:
+                # 앞 원문의 CR과 합쳐질 수 있는 첫 LF는 제외한다.
+                inserted[name] += count * xml_text_size(value[1:] if value.startswith("\n") else value, prefix)
+            # 원본 기준 검사에는 hp:보다 짧아진 만큼만 빼고 긴 접두어 차액은 더하지 않는다.
+            sizes[name] += count * (delta - max(0, 3 - prefix) * breaks)
             tags[name] += count * breaks
     for name, delta in sizes.items():
         if len(ed.raw[name]) + delta > MAX_XML_BYTES:
             raise HwpxError("too_large", f"{name}의 예상 크기가 한도를 넘습니다. 치환 횟수나 값의 길이를 줄여 주세요.")
         if tags[name] and ed.raw[name].count(b"<") + tags[name] > MAX_XML_TAGS:
             raise HwpxError("too_complex", f"{name}의 예상 태그 수가 한도를 넘습니다. 치환 횟수나 줄바꿈을 줄여 주세요.")
+    for name, size in inserted.items():
+        if size > MAX_XML_BYTES:
+            raise HwpxError("too_large", f"{name}의 예상 크기가 한도를 넘습니다. 치환 횟수나 값의 길이를 줄여 주세요.")
 
 
 def apply_items(ed, items):
+    # 원문 범위를 확정하는 동안만 같은 검색의 순번 목록을 공유한다.
+    matches = lru_cache(maxsize=8)(ed.matches)
     plans, results = {}, {}
     ranges, owners = defaultdict(list), defaultdict(set)
     conflicts = set()
@@ -1191,7 +1400,7 @@ def apply_items(ed, items):
 
     for i, item in enumerate(items, 1):
         try:
-            plan = plans[i] = resolve(ed, ed.doc, item)
+            plan = plans[i] = resolve(ed, ed.doc, item, matches)
         except FillError as exc:
             fail(i, exc)
             continue
@@ -1203,6 +1412,7 @@ def apply_items(ed, items):
             owners[plan["field"][1]].add(i)
         for p, start, end in plan.get("hits", []):
             ranges[p].append((start, end, i))
+    matches.cache_clear()
     for ids in owners.values():
         if len(ids) > 1:
             conflicts.update(ids)
@@ -1282,29 +1492,56 @@ def apply_items(ed, items):
 
 def collect_slots(doc: Document, max_items: int, editor: "Optional[Editor]" = None) -> dict:
     ed = editor or Editor(doc.path, doc)
-    st = hwpx_analyze.structure(doc, max_items=max_items)
+    # 주소가 잘린 표는 후보 수에서도 제외한다.
+    limit = sum(len(t.cells) for t in doc.tables) if ed.unsafe_tables else max_items
+    st = hwpx_analyze.structure(doc, max_items=max(limit, max_items))
+    totals = {}
+    for key in ("empty_cells", "named_cells"):
+        if not ed.tables_match or ed.unsafe_tables:
+            rows = [c for c in st[key] if ed.tables_match and c["table"] not in ed.unsafe_tables]
+            totals[key], st[key] = len(rows), rows[:max_items]
+        else:
+            totals[key] = st["summary"][key]
+
+    targets = {(c["table"], c["row"], c["col"]) for kind in ("empty_cells", "named_cells") for c in st[kind]}
+    by_addr = {}
+    for number in {t for t, _, _ in targets}:
+        for tr in children(ed.tables[number - 1], "tr"):
+            for tc in children(tr, "tc"):
+                addr = first_child(tc, "cellAddr")
+                key = number, to_int(addr.get("rowAddr")) + 1, to_int(addr.get("colAddr")) + 1
+                if key in targets:
+                    by_addr[key] = tc
+
+    def cell_flags(c):
+        try:
+            ed.cell_content(by_addr[c["table"], c["row"], c["col"]], True)
+        except FillError as exc:
+            if exc.code == "has_objects":
+                return {"has_objects": True, "message": exc.message}
+        return {}
 
     def cell_where(c):
         return ed.location(ed.tables[c["table"] - 1])[1] + f" ({c['row']},{c['col']})"
 
-    cells = [{"label": c["label"], "where": cell_where(c),
+    cells = [{"label": c["label"], "where": cell_where(c), **cell_flags(c),
               "fill": {"cell": f"표 {c['table']} ({c['row']},{c['col']})", "value": ""}}
-             for c in st["empty_cells"] if ed.tables_match and c["table"] not in ed.unsafe_tables]
+             for c in st["empty_cells"]]
     names = Counter(c["name"] for t in doc.tables for c in t.cells if c["name"])
     named = []
     for c in st["named_cells"]:
-        if not ed.tables_match or c["table"] in ed.unsafe_tables:
-            continue
         name = c["name"]
         fill = ({"cell": f"표 {c['table']} ({c['row']},{c['col']})", "value": ""} if names[name] > 1
                 else {"name": name, "kind": "cell", "value": ""})
-        named.append({"name": name, "where": cell_where(c), "filled": c["filled"], "fill": fill})
+        named.append({"name": name, "where": cell_where(c), "filled": c["filled"], "fill": fill, **cell_flags(c)})
     fields = []
+    totals["click_fields"] = 0
     for begin in ed.field_order:
         name = begin.get("name")
-        if len(fields) >= max_items:
-            break
         if begin.get("type") != "CLICK_HERE" or not name:
+            continue
+        totals["click_fields"] += 1
+        if len(fields) >= max_items:
             continue
         entry = {"name": name, "where": ed.location(begin)[1]}
         if len(ed.fields(name)) != 1:
@@ -1316,18 +1553,30 @@ def collect_slots(doc: Document, max_items: int, editor: "Optional[Editor]" = No
         fields.append(entry)
     # 표시와 순번 모두 치환과 같은 원문에서 찾는다.
     paras = list(ed.paragraphs())
-    found = {}
+    found, previous = {}, Counter()
+    totals["placeholders"] = 0
     for p in paras:
         search = ed.original(p)
         for (a, b), kind in search.marks().items():
-            found[kind, search.text[a:b]] = None
-    marks = []
+            totals["placeholders"] += 1
+            key = kind, search.text[a:b]
+            found[key] = None
+            if a not in search.extra_boxes:
+                previous[key] += 1
+    # 추가된 체크박스가 이전 표시 한도 안의 날짜를 밀어내지 않게 한다.
+    rank, date_positions = 0, {}
+    for key, count in previous.items():
+        if key[0] == "날짜 빈칸":
+            date_positions[key] = rank
+        rank += count
+    marks, dates = [], {}
     for kind, mark in found:
-        if len(marks) >= max_items:
-            break
+        pos = date_positions.get((kind, mark))
+        if (pos if pos is not None else len(marks)) >= max_items:
+            continue
         places = ed.matches(mark, paras=paras)
         for k, (p, i, end) in enumerate(places, start=1):
-            if len(marks) >= max_items:
+            if (pos if pos is not None else len(marks)) >= max_items:
                 break
             # 순번(k)은 모든 일치로 매기되(바꿀 때와 같게), 자리표시가 아닌 것은 보여 주지 않는다:
             # 줄 맨 앞 □(글머리 기호), ○○○ 안쪽의 ○○처럼 같은 기호가 이어진 더 긴 표시의 일부
@@ -1336,11 +1585,19 @@ def collect_slots(doc: Document, max_items: int, editor: "Optional[Editor]" = No
             fill = {"find": mark, "value": ""}
             if len(places) > 1:
                 fill["nth"] = k
-            marks.append({"kind": kind, "text": mark, "nth": k if len(places) > 1 else None, "total": len(places),
-                          "where": ed.location(p)[1],
-                          "context": ed.original(p).context(i, end), "fill": fill})
-    return {"warnings": ed.warnings, "empty_cells": cells, "named_cells": named, "click_fields": fields, "placeholders": marks,
-            "label_values": st["label_value_pairs"][:max_items]}
+            row = {"kind": kind, "text": mark, "nth": k if len(places) > 1 else None, "total": len(places),
+                   "where": ed.location(p)[1], "context": ed.original(p).context(i, end), "fill": fill}
+            if pos is None:
+                marks.append(row)
+            else:
+                dates[pos] = row
+                pos += 1
+    marks = _merge_dates(marks, dates, max_items)
+    totals["label_values"] = st["summary"]["label_value_pairs"]
+    slots = {"empty_cells": cells, "named_cells": named, "click_fields": fields, "placeholders": marks,
+             "label_values": st["label_value_pairs"][:max_items]}
+    omitted = {key: totals[key] - len(rows) for key, rows in slots.items()}
+    return {"warnings": ed.warnings, **slots, "totals": totals, "omitted": omitted}
 
 
 def cmd_slots(args) -> int:
@@ -1357,10 +1614,13 @@ def cmd_slots(args) -> int:
         out.extend(fmt(r) for r in rows) if rows else out.append("- 없음")
         out.append("")
 
+    def cell_hint(r):
+        return r.get("message") or f"`{json.dumps(r['fill'], ensure_ascii=False)}`"
+
     block("빈 표 칸", slots["empty_cells"],
-          lambda r: f"- {r['label']} ({r['where']}) → `{json.dumps(r['fill'], ensure_ascii=False)}`")
+          lambda r: f"- {r['label']} ({r['where']}) → {cell_hint(r)}")
     block("이름 붙은 칸", slots["named_cells"],
-          lambda r: f"- {r['name']} ({r['where']}){' (채워져 있음)' if r['filled'] else ''} → `{json.dumps(r['fill'], ensure_ascii=False)}`")
+          lambda r: f"- {r['name']} ({r['where']}){' (채워져 있음)' if r['filled'] else ''} → {cell_hint(r)}")
     block("누름틀", slots["click_fields"],
           lambda r: f"- {r['name']} ({r['where']}) → " + (r.get("message") or f"`{json.dumps(r['fill'], ensure_ascii=False)}`"))
     block("자리표시·체크박스", slots["placeholders"],
@@ -1372,7 +1632,7 @@ def cmd_slots(args) -> int:
         out.append("")
     if any(r["nth"] for r in slots["placeholders"]):
         out.append("같은 글자가 여러 곳에 있으면 `nth`로 몇 번째인지 지정한다. 모두 같은 값이면 nth 대신 `\"all\": true`.")
-    if args.max_items and len(slots["placeholders"]) >= args.max_items:
+    if slots["omitted"]["placeholders"]:
         out.append(f"자리표시가 많아 {args.max_items}개까지만 보였습니다. --max-items로 늘릴 수 있습니다.")
     out.append("값 JSON 예: `[{\"label\": \"성명\", \"value\": \"홍길동\"}, {\"find\": \"○○○\", \"value\": \"…\"}]`")
     emit("\n".join(out))
